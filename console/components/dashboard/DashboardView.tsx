@@ -1,7 +1,7 @@
 ﻿"use client";
 
 import dynamic from "next/dynamic";
-import type { FormEvent, ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   IconAlert,
   IconBell,
@@ -16,6 +16,8 @@ import {
   IconMapPin,
   IconMapPinOff,
   IconMessage,
+  IconPencil,
+  IconPlus,
   IconRadio,
   IconRadioTower,
   IconSiren,
@@ -24,7 +26,9 @@ import {
   IconX,
   LogoMark,
 } from "@/components/icons";
+import { deviceDisplayName } from "@/lib/devices";
 import { ago, formatCoord, shortAgo } from "@/lib/format";
+import { DeviceSwitcher, type DeviceTab } from "./DeviceSwitcher";
 import {
   CADENCES,
   DEFAULT_CADENCE_INDEX,
@@ -276,7 +280,11 @@ function Vital({
 }
 
 function Masthead({
+  deviceId,
   active,
+  name,
+  label,
+  onRename,
   presence,
   listener,
   phoneOnline,
@@ -285,7 +293,11 @@ function Masthead({
   stale,
   now,
 }: {
+  deviceId: string;
   active: Meta;
+  name: string;
+  label: string | null;
+  onRename: (label: string) => void;
   presence: DashboardModel["presence"];
   listener: DashboardModel["listener"];
   phoneOnline: boolean;
@@ -304,6 +316,24 @@ function Masthead({
     typeof presence.battery === "number" && presence.battery >= 0 ? presence.battery : null;
   const fixAt = current?.at ?? current?.ts;
 
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  // Switching phones always leaves rename mode so a draft never jumps phones.
+  useEffect(() => {
+    setEditing(false);
+  }, [deviceId, name]);
+
+  function beginEdit() {
+    setDraft(label ?? "");
+    setEditing(true);
+  }
+
+  function submitRename() {
+    onRename(draft);
+    setEditing(false);
+  }
+
   return (
     <section aria-label="Device status" className="panel overflow-hidden">
       <div className="px-5 pb-5 pt-5 sm:px-6 sm:pb-6 sm:pt-6 lg:px-7">
@@ -315,9 +345,62 @@ function Masthead({
             {sharingOn ? "sharing location" : "location sharing off"}
           </span>
         </p>
-        <h1 className="mt-2.5 truncate font-display text-[34px] leading-none text-mist-50 sm:text-5xl">
-          {active.name ?? "Notes phone"}
-        </h1>
+        {editing ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitRename();
+            }}
+            className="mt-2.5 flex flex-wrap items-center gap-2"
+          >
+            <label htmlFor="device-rename" className="sr-only">
+              Phone name
+            </label>
+            <input
+              id="device-rename"
+              autoFocus
+              maxLength={32}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                }
+              }}
+              placeholder={active.name ?? active.model ?? "Phone name"}
+              className="field h-12 min-w-0 flex-1 font-sans text-xl sm:max-w-sm"
+            />
+            <button type="submit" className="btn-signal min-h-[44px] px-4">
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="btn-ghost min-h-[44px] px-4"
+            >
+              Cancel
+            </button>
+            <p className="w-full text-xs leading-relaxed text-mist-500">
+              Leave empty to use the phone&apos;s own name.
+            </p>
+          </form>
+        ) : (
+          <div className="mt-2.5 flex items-center gap-2.5">
+            <h1 className="min-w-0 truncate font-display text-[34px] leading-none text-mist-50 sm:text-5xl">
+              {name || "Notes phone"}
+            </h1>
+            <button
+              type="button"
+              onClick={beginEdit}
+              title="Rename phone"
+              aria-label={`Rename ${name || "phone"}`}
+              className="mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-transparent text-mist-500 transition-colors hover:border-line hover:bg-ink-800 hover:text-mist-100"
+            >
+              <IconPencil className="h-4 w-4" />
+            </button>
+          </div>
+        )}
         {metaParts.length > 0 && (
           <p className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] leading-relaxed tracking-wide text-mist-500">
             {metaParts.map((part, i) => (
@@ -1131,11 +1214,15 @@ function PairingView({
   onCodeChange,
   busy,
   onPair,
+  adding = false,
+  onCancel,
 }: {
   code: string;
   onCodeChange: (value: string) => void;
   busy: boolean;
   onPair: () => void;
+  adding?: boolean;
+  onCancel?: () => void;
 }) {
   const steps: [string, string, string][] = [
     ["01", "Open Notes", "Open the Notes app on the phone."],
@@ -1159,14 +1246,15 @@ function PairingView({
         <div className="relative p-6 sm:p-9 lg:p-11">
           <p className="eyebrow flex items-center gap-2 text-signal">
             <IconLock className="h-3.5 w-3.5" />
-            Setup · one phone
+            {adding ? "Setup · add phone" : "Setup · pair a phone"}
           </p>
           <h1 className="mt-3 font-display text-4xl leading-[1] text-mist-50 sm:text-5xl">
-            Pair your phone
+            {adding ? "Add another phone" : "Pair your phone"}
           </h1>
           <p className="mt-4 max-w-xl text-sm leading-relaxed text-mist-300 sm:text-[15px]">
-            No device is linked yet. The pairing code lives behind the hidden panel in Notes —
-            nothing on the cover screen shows it.
+            {adding
+              ? "Get the 6-digit code from the hidden Notes panel on the new phone and enter it below. Every phone already linked here stays connected."
+              : "No device is linked yet. The pairing code lives behind the hidden panel in Notes — nothing on the cover screen shows it."}
           </p>
 
           <ol className="mt-7 grid gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-3">
@@ -1199,11 +1287,21 @@ function PairingView({
               />
             </label>
             <button type="submit" disabled={busy} className="btn-signal h-14 px-7 text-base">
-              {busy ? "Pairing…" : "Pair device"}
+              {busy ? "Pairing…" : adding ? "Add phone" : "Pair device"}
             </button>
+            {onCancel && (
+              <button
+                type="button"
+                onClick={onCancel}
+                disabled={busy}
+                className="btn-ghost h-14 px-5 text-base"
+              >
+                Cancel
+              </button>
+            )}
           </form>
           <p className="mt-3 text-xs leading-relaxed text-mist-500">
-            Single-use code · expires in 10 minutes · one phone only.
+            Single-use code · expires in 10 minutes · each phone pairs separately.
           </p>
         </div>
       </section>
@@ -1265,8 +1363,12 @@ function MobileAlertBar({
 
 export function DashboardView({
   checking,
-  devices,
+  deviceList,
+  activeId,
+  activeName,
   active,
+  addingDevice,
+  summaries,
   presence,
   listener,
   current,
@@ -1274,12 +1376,11 @@ export function DashboardView({
   policy,
   smsDebug,
   triggers,
-  phoneAlert,
+  pcAlarm,
   sharingFlag,
   locDebug,
   debugError,
   alertState,
-  pcAlarmActive,
   soundReady,
   now,
   showTrail,
@@ -1294,6 +1395,10 @@ export function DashboardView({
   busy,
   alertBusy,
   onPair,
+  onStartAddDevice,
+  onCancelAddDevice,
+  onSelectDevice,
+  onRenameDevice,
   onUnpair,
   onSendAlert,
   onSavePin,
@@ -1306,7 +1411,26 @@ export function DashboardView({
 }: DashboardViewProps) {
   if (checking) return <BootScreen />;
 
-  const hasDevice = Boolean(active);
+  const activeDevice = activeId ? deviceList.find((d) => d.id === activeId) ?? null : null;
+  const hasDevice = Boolean(active && activeDevice);
+  const showChrome = hasDevice && !addingDevice;
+  const multiple = deviceList.length > 1;
+  const deviceTabs: DeviceTab[] = deviceList.map((d) => {
+    const summary = summaries[d.id];
+    const p = summary?.presence;
+    const online = Boolean(p?.online || summary?.listener?.online);
+    const sharingOff = d.meta.sharing === false || p?.sharing === false || p?.mode === "off";
+    return {
+      id: d.id,
+      name: deviceDisplayName(d, multiple),
+      model: d.meta.model,
+      online,
+      battery: typeof p?.battery === "number" && p.battery >= 0 ? p.battery : null,
+      sharingOff,
+      lastSeen: p?.lastSeen ?? summary?.listener?.ts,
+      alerting: pcAlarm?.deviceId === d.id,
+    };
+  });
   const phoneOnline = Boolean(presence.online || listener.online);
   // Sharing is "connected" only while the phone says so: meta/sharing=false,
   // presence.sharing=false or mode "off" all mean the phone stopped sharing.
@@ -1347,10 +1471,10 @@ export function DashboardView({
 
       <main
         className={`mx-auto w-full max-w-[1320px] flex-1 px-4 pt-5 sm:px-6 sm:pt-6 lg:px-8 ${
-          hasDevice ? "pb-28 lg:pb-12" : "pb-12"
+          showChrome ? "pb-28 lg:pb-12" : "pb-12"
         }`}
       >
-        {pcAlarmActive && (
+        {pcAlarm && (
           <section
             role="alert"
             aria-live="assertive"
@@ -1366,7 +1490,7 @@ export function DashboardView({
                     Phone requested alarm
                   </p>
                   <p className="mt-2 text-sm leading-relaxed text-mist-300">
-                    Received {ago(phoneAlert?.at, now)} from the phone.{" "}
+                    Received {ago(pcAlarm.at, now)} from {pcAlarm.name}.{" "}
                     {soundReady
                       ? "Ringing on this PC until you stop it (auto-stops after 2 minutes)."
                       : "PC sound is off — enable PC alarm sound to ring here."}
@@ -1425,12 +1549,37 @@ export function DashboardView({
           </div>
         )}
 
-        {!hasDevice || !active ? (
+        {showChrome && multiple && (
+          <div className="mb-4">
+            <DeviceSwitcher
+              tabs={deviceTabs}
+              activeId={activeId}
+              onSelect={onSelectDevice}
+              onAdd={onStartAddDevice}
+              now={now}
+            />
+          </div>
+        )}
+
+        {!hasDevice || !active || !activeDevice ? (
           <PairingView code={code} onCodeChange={setCode} busy={busy} onPair={onPair} />
+        ) : addingDevice ? (
+          <PairingView
+            adding
+            code={code}
+            onCodeChange={setCode}
+            busy={busy}
+            onPair={onPair}
+            onCancel={onCancelAddDevice}
+          />
         ) : (
           <>
             <Masthead
+              deviceId={activeDevice.id}
               active={active}
+              name={activeName}
+              label={activeDevice.label}
+              onRename={(label) => onRenameDevice(activeDevice.id, label)}
               presence={presence}
               listener={listener}
               phoneOnline={phoneOnline}
@@ -1494,23 +1643,42 @@ export function DashboardView({
 
             <footer className="mt-6 flex flex-col gap-4 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
               <p className="max-w-xl text-xs leading-relaxed text-mist-500">
-                One phone per console. Unpairing clears the shared data on this console and asks
-                the phone to forget the link and show a new pairing code.
+                {multiple ? (
+                  <>
+                    Unpairing <span className="text-mist-300">{activeName}</span> clears its shared
+                    data on this console and asks that phone to forget the link and show a new
+                    pairing code. Other phones stay linked.
+                  </>
+                ) : (
+                  "Unpairing clears the shared data on this console and asks the phone to forget the link and show a new pairing code."
+                )}
               </p>
-              <button
-                type="button"
-                onClick={onUnpair}
-                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 self-start rounded-xl border border-line px-4 text-sm font-medium text-mist-400 transition-colors hover:border-danger-line hover:bg-danger-soft hover:text-danger sm:self-auto"
-              >
-                <IconUnlink className="h-4 w-4" />
-                Unpair device / start fresh
-              </button>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {!multiple && (
+                  <button
+                    type="button"
+                    onClick={onStartAddDevice}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-line px-4 text-sm font-medium text-mist-300 transition-colors hover:border-signal-line hover:bg-signal-soft hover:text-signal"
+                  >
+                    <IconPlus className="h-4 w-4" />
+                    Add phone
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onUnpair}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-line px-4 text-sm font-medium text-mist-400 transition-colors hover:border-danger-line hover:bg-danger-soft hover:text-danger"
+                >
+                  <IconUnlink className="h-4 w-4" />
+                  {multiple ? "Unpair this phone" : "Unpair device / start fresh"}
+                </button>
+              </div>
             </footer>
           </>
         )}
       </main>
 
-      {hasDevice && (
+      {showChrome && (
         <MobileAlertBar
           phoneOnline={phoneOnline}
           alertBusy={alertBusy}

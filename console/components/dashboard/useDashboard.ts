@@ -7,13 +7,22 @@ import { get, onValue, ref, remove, set, update } from "firebase/database";
 import { auth, db } from "@/lib/firebase";
 import type { TrailPoint } from "@/components/DeviceMap";
 import {
+  deviceDisplayName,
+  parseDeviceEntries,
+  readDeviceParam,
+  writeDeviceParam,
+} from "@/lib/devices";
+import {
   CADENCES,
   type AlertState,
   type Current,
   type DebugError,
+  type DeviceInfo,
+  type DeviceSummary,
   type ListenerState,
   type LocDebug,
   type Meta,
+  type PcAlarm,
   type PhoneAlert,
   type Policy,
   type Presence,
@@ -23,15 +32,25 @@ import {
 
 /**
  * All data + side effects for the dashboard. Kept free of markup so the view
- * stays presentational. Every Firebase path and guard is unchanged from the
- * pre-redesign page.
+ * stays presentational. Every Firebase path and guard is the same as before
+ * multi-device support; the only addition is a tiny per-phone summary
+ * (presence/listener) and a per-phone `phoneAlert` listener so the PC alarm
+ * rings no matter which linked phone is currently open.
  */
 export function useDashboard() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [checking, setChecking] = useState(true);
-  const [devices, setDevices] = useState<Record<string, Meta>>({});
+  const [deviceList, setDeviceList] = useState<DeviceInfo[]>([]);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  // Which phone the telemetry state below belongs to. Until the selection
+  // effect rebinds it, the view treats telemetry as empty, so the frame right
+  // after switching phones never shows the previous phone's numbers.
+  const [boundDevice, setBoundDevice] = useState<string | null>(null);
+  const [addingDevice, setAddingDevice] = useState(false);
+  const [summaries, setSummaries] = useState<Record<string, DeviceSummary>>({});
+  const [phoneAlerts, setPhoneAlerts] = useState<Record<string, PhoneAlert | null>>({});
   const [presence, setPresence] = useState<Presence>({});
   const [listener, setListener] = useState<ListenerState>({});
   const [current, setCurrent] = useState<Current | null>(null);
@@ -48,17 +67,20 @@ export function useDashboard() {
   const [showTrail, setShowTrail] = useState(true);
   const [alertState, setAlertState] = useState<AlertState | null>(null);
   const [alertBusy, setAlertBusy] = useState(false);
-  const [phoneAlert, setPhoneAlert] = useState<PhoneAlert | null>(null);
   const [sharingFlag, setSharingFlag] = useState<boolean | null>(null);
   const [locDebug, setLocDebug] = useState<LocDebug | null>(null);
   const [debugError, setDebugError] = useState<DebugError | null>(null);
-  const [pcAlarmActive, setPcAlarmActive] = useState(false);
+  const [pcAlarm, setPcAlarm] = useState<{ deviceId: string; at: number } | null>(null);
   const [soundReady, setSoundReady] = useState(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const alarmNodesRef = useRef<{ stop: () => void } | null>(null);
-  const activeAlertAtRef = useRef<number | null>(null);
+  const activeAlertRef = useRef<{ deviceId: string; at: number } | null>(null);
+  // Alerts already stopped/expired in this tab. The DB write marking them
+  // "seen" is async; this keeps a lingering "pending" snapshot from re-ringing.
+  const handledAlertsRef = useRef<Set<string>>(new Set());
   const autoStopRef = useRef<number | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const deviceSeqRef = useRef(0);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30_000);
@@ -78,57 +100,153 @@ export function useDashboard() {
     });
   }, [router]);
 
-  // device list
+  // ---- Linked phones ------------------------------------------------------
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
     const devicesRef = ref(db, `users/${user.uid}/devices`);
     const unsub = onValue(devicesRef, async (snap) => {
-      const ids = Object.keys((snap.val() as Record<string, boolean> | null) ?? {});
-      const entries = await Promise.all(
-        ids.map(async (id) => {
-          const metaSnap = await get(ref(db, `devices/${id}/meta`));
-          return [id, (metaSnap.val() ?? {}) as Meta] as const;
+      const seq = ++deviceSeqRef.current;
+      const parsed = parseDeviceEntries(snap.val());
+      const list = await Promise.all(
+        parsed.map(async (entry) => {
+          const metaSnap = await get(ref(db, `devices/${entry.id}/meta`));
+          return {
+            id: entry.id,
+            meta: (metaSnap.val() ?? {}) as Meta,
+            label: entry.label,
+            addedAt: entry.addedAt,
+          } satisfies DeviceInfo;
         })
       );
-      setDevices(Object.fromEntries(entries));
-      setSelected((prev) => (prev && ids.includes(prev) ? prev : ids[0] ?? null));
+      // A newer membership snapshot already started; let it win.
+      if (cancelled || seq !== deviceSeqRef.current) return;
+      setDeviceList(list);
+      setDevicesLoaded(true);
+      const ids = new Set(list.map((d) => d.id));
+      setSelected((prev) => {
+        if (prev && ids.has(prev)) return prev;
+        const wanted = readDeviceParam();
+        if (wanted && ids.has(wanted)) return wanted;
+        return list[0]?.id ?? null;
+      });
+      // Forget transient state for phones that are no longer linked.
+      setSummaries((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([id]) => ids.has(id)))
+      );
+      setPhoneAlerts((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([id]) => ids.has(id)))
+      );
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [user]);
 
-  // selected device telemetry
+  // Keep the chosen phone in the URL so refresh / back / Photos open the same
+  // one. Wait for the first membership read before touching the URL, otherwise
+  // a deep link like `?device=B` would be wiped while the list is still loading.
+  const deviceCount = deviceList.length;
   useEffect(() => {
-    if (!selected) {
-      setPresence({});
-      setListener({});
-      setCurrent(null);
-      setTrail([]);
-      setPolicy({});
-      setSmsDebug(null);
-      setTriggers(null);
-      setPhoneAlert(null);
-      setSharingFlag(null);
-      setLocDebug(null);
-      setDebugError(null);
-      return;
+    if (!user || !devicesLoaded) return;
+    if (selected) writeDeviceParam(selected);
+    else if (deviceCount === 0) writeDeviceParam(null);
+  }, [selected, user, deviceCount, devicesLoaded]);
+
+  const deviceKey = deviceList.map((d) => d.id).join("|");
+
+  // Tiny always-on status per linked phone for the device switcher.
+  useEffect(() => {
+    const ids = deviceKey ? deviceKey.split("|") : [];
+    const unsubs: (() => void)[] = [];
+    for (const id of ids) {
+      const apply = (patch: Partial<DeviceSummary>) =>
+        setSummaries((prev) => ({ ...prev, [id]: { ...(prev[id] ?? {}), ...patch } }));
+      unsubs.push(
+        onValue(ref(db, `devices/${id}/presence`), (s) =>
+          apply({ presence: (s.val() ?? {}) as Presence })
+        )
+      );
+      unsubs.push(
+        onValue(ref(db, `devices/${id}/listener`), (s) =>
+          apply({ listener: (s.val() ?? {}) as ListenerState })
+        )
+      );
     }
+    return () => unsubs.forEach((u) => u());
+  }, [deviceKey]);
+
+  // `phoneAlert` is a tiny node; listen for every linked phone so the PC
+  // alarm rings even when the phone asking is not the one open on screen.
+  useEffect(() => {
+    const ids = deviceKey ? deviceKey.split("|") : [];
+    const unsubs: (() => void)[] = [];
+    for (const id of ids) {
+      unsubs.push(
+        onValue(ref(db, `devices/${id}/phoneAlert`), (s) =>
+          setPhoneAlerts((prev) => ({
+            ...prev,
+            [id]: (s.val() ?? null) as PhoneAlert | null,
+          }))
+        )
+      );
+    }
+    return () => unsubs.forEach((u) => u());
+  }, [deviceKey]);
+
+  // ---- Selected phone telemetry -------------------------------------------
+  useEffect(() => {
+    // Clear first: switching phones must never flash the previous phone's data.
+    setPresence({});
+    setListener({});
+    setCurrent(null);
+    setTrail([]);
+    setPolicy({});
+    setPinInput("");
+    setSmsDebug(null);
+    setTriggers(null);
+    setSharingFlag(null);
+    setLocDebug(null);
+    setDebugError(null);
+    setAlertState(null);
+    setAlertBusy(false);
+    setBoundDevice(selected);
+    if (!selected) return;
     const base = `devices/${selected}`;
     const unsubscribers = [
-      onValue(ref(db, `${base}/meta/sharing`), (s) => setSharingFlag(s.exists() ? s.val() === true : null)),
+      onValue(ref(db, `${base}/meta/sharing`), (s) =>
+        setSharingFlag(s.exists() ? s.val() === true : null)
+      ),
       onValue(ref(db, `${base}/presence`), (s) => setPresence((s.val() ?? {}) as Presence)),
       onValue(ref(db, `${base}/listener`), (s) => setListener((s.val() ?? {}) as ListenerState)),
-      onValue(ref(db, `${base}/location/current`), (s) => setCurrent((s.val() ?? null) as Current | null)),
+      onValue(ref(db, `${base}/location/current`), (s) =>
+        setCurrent((s.val() ?? null) as Current | null)
+      ),
       onValue(ref(db, `${base}/policy`), (s) => setPolicy((s.val() ?? {}) as Policy)),
-      onValue(ref(db, `${base}/debug/lastSms`), (s) => setSmsDebug((s.val() ?? null) as SmsDebug | null)),
-      onValue(ref(db, `${base}/debug/triggers`), (s) => setTriggers((s.val() ?? null) as Triggers | null)),
-      onValue(ref(db, `${base}/debug/location`), (s) => setLocDebug((s.val() ?? null) as LocDebug | null)),
-      onValue(ref(db, `${base}/debug/lastError`), (s) => setDebugError((s.val() ?? null) as DebugError | null)),
-      onValue(ref(db, `${base}/phoneAlert`), (s) => setPhoneAlert((s.val() ?? null) as PhoneAlert | null)),
+      onValue(ref(db, `${base}/debug/lastSms`), (s) =>
+        setSmsDebug((s.val() ?? null) as SmsDebug | null)
+      ),
+      onValue(ref(db, `${base}/debug/triggers`), (s) =>
+        setTriggers((s.val() ?? null) as Triggers | null)
+      ),
+      onValue(ref(db, `${base}/debug/location`), (s) =>
+        setLocDebug((s.val() ?? null) as LocDebug | null)
+      ),
+      onValue(ref(db, `${base}/debug/lastError`), (s) =>
+        setDebugError((s.val() ?? null) as DebugError | null)
+      ),
       onValue(ref(db, `${base}/commands`), (s) => {
-        const list = Object.values((s.val() ?? {}) as Record<string, { type?: string; status?: string; createdAt?: number }>);
-        const alerts = list.filter((c) => c.type === "alert").sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+        const list = Object.values(
+          (s.val() ?? {}) as Record<string, { type?: string; status?: string; createdAt?: number }>
+        );
+        const alerts = list
+          .filter((c) => c.type === "alert")
+          .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
         const latest = alerts[0];
-        setAlertState(latest ? { status: latest.status ?? "pending", sentAt: latest.createdAt ?? 0 } : null);
+        setAlertState(
+          latest ? { status: latest.status ?? "pending", sentAt: latest.createdAt ?? 0 } : null
+        );
       }),
     ];
     return () => unsubscribers.forEach((u) => u());
@@ -158,13 +276,15 @@ export function useDashboard() {
   const showNotice = useCallback((message: string, tone: "ok" | "err") => {
     setNotice(message);
     setNoticeTone(tone);
+    setBusy(false);
   }, []);
 
   const dismissNotice = useCallback(() => setNotice(""), []);
 
   // ---- Reverse siren: phone -> PC alarm ----------------------------------
   // The phone writes devices/{id}/phoneAlert {at, status:"pending"}. The PC
-  // rings only for fresh alerts (<=60 s old) and stops on button or after 2 min.
+  // rings only for fresh alerts (<=60 s old) and stops on button or after
+  // 2 minutes. Any linked phone can ask, not only the one currently open.
   const stopPcTone = useCallback(() => {
     const current = alarmNodesRef.current;
     if (!current) return;
@@ -229,21 +349,22 @@ export function useDashboard() {
     }
     if (ctx.state === "running") {
       setSoundReady(true);
-      if (activeAlertAtRef.current !== null) startPcTone();
+      if (activeAlertRef.current !== null) startPcTone();
     }
   }, [startPcTone]);
 
   function stopPhoneAlarm(ackBy: string) {
-    const at = activeAlertAtRef.current;
+    const active = activeAlertRef.current;
+    if (active) handledAlertsRef.current.add(`${active.deviceId}|${active.at}`);
     stopPcTone();
     if (autoStopRef.current) {
       window.clearTimeout(autoStopRef.current);
       autoStopRef.current = null;
     }
-    activeAlertAtRef.current = null;
-    setPcAlarmActive(false);
-    if (selected && at !== null) {
-      void update(ref(db, `devices/${selected}/phoneAlert`), {
+    activeAlertRef.current = null;
+    setPcAlarm(null);
+    if (active) {
+      void update(ref(db, `devices/${active.deviceId}/phoneAlert`), {
         status: "seen",
         ackAt: Date.now(),
         ackBy,
@@ -252,50 +373,87 @@ export function useDashboard() {
   }
 
   useEffect(() => {
-    if (!selected || !phoneAlert || phoneAlert.status !== "pending") {
-      if (activeAlertAtRef.current !== null) {
-        stopPcTone();
-        if (autoStopRef.current) {
-          window.clearTimeout(autoStopRef.current);
-          autoStopRef.current = null;
-        }
-        activeAlertAtRef.current = null;
-        setPcAlarmActive(false);
+    const nowMs = Date.now();
+
+    // Drop handled markers once the stored alert is no longer that pending one.
+    for (const key of [...handledAlertsRef.current]) {
+      const cut = key.lastIndexOf("|");
+      const id = key.slice(0, cut);
+      const at = Number(key.slice(cut + 1));
+      const alert = phoneAlerts[id];
+      if (!alert || alert.status !== "pending" || (alert.at ?? 0) !== at) {
+        handledAlertsRef.current.delete(key);
       }
-      return;
     }
-    const at = phoneAlert.at ?? 0;
-    if (!at) return;
-    if (Date.now() - at > 60_000) {
-      // Triggered while the phone was offline / arrived too late: never ring late.
-      void update(ref(db, `devices/${selected}/phoneAlert`), { status: "expired" }).catch(() => {});
-      return;
+
+    // Never ring late: a pending alert older than 60 s is marked expired.
+    for (const [id, alert] of Object.entries(phoneAlerts)) {
+      if (!alert || alert.status !== "pending") continue;
+      const at = alert.at ?? 0;
+      if (at && nowMs - at > 60_000) {
+        void update(ref(db, `devices/${id}/phoneAlert`), { status: "expired" }).catch(() => {});
+      }
     }
-    if (activeAlertAtRef.current === at) return;
-    activeAlertAtRef.current = at;
-    setPcAlarmActive(true);
-    startPcTone();
-    if (autoStopRef.current) window.clearTimeout(autoStopRef.current);
-    autoStopRef.current = window.setTimeout(() => {
+
+    // Already ringing? Keep going unless that alert was acked from elsewhere,
+    // expired, or its phone was unlinked.
+    const current = activeAlertRef.current;
+    if (current) {
+      const alert = phoneAlerts[current.deviceId];
+      const stillPending =
+        deviceList.some((d) => d.id === current.deviceId) &&
+        alert?.status === "pending" &&
+        (alert.at ?? 0) === current.at;
+      if (stillPending) return;
       stopPcTone();
-      activeAlertAtRef.current = null;
-      setPcAlarmActive(false);
-      void update(ref(db, `devices/${selected}/phoneAlert`), {
-        status: "seen",
-        ackAt: Date.now(),
-        ackBy: "auto",
-      }).catch(() => {});
+      if (autoStopRef.current) {
+        window.clearTimeout(autoStopRef.current);
+        autoStopRef.current = null;
+      }
+      activeAlertRef.current = null;
+      setPcAlarm(null);
+    }
+
+    // Ring for the most recent fresh pending alert from any linked phone.
+    let next: { deviceId: string; at: number } | null = null;
+    for (const device of deviceList) {
+      const alert = phoneAlerts[device.id];
+      if (!alert || alert.status !== "pending") continue;
+      const at = alert.at ?? 0;
+      if (!at || nowMs - at > 60_000) continue;
+      if (handledAlertsRef.current.has(`${device.id}|${at}`)) continue;
+      if (!next || at > next.at) next = { deviceId: device.id, at };
+    }
+    if (!next) return;
+
+    activeAlertRef.current = next;
+    setPcAlarm(next);
+    startPcTone();
+    autoStopRef.current = window.setTimeout(() => {
+      const active = activeAlertRef.current;
+      if (active) handledAlertsRef.current.add(`${active.deviceId}|${active.at}`);
+      stopPcTone();
+      activeAlertRef.current = null;
+      setPcAlarm(null);
+      if (active) {
+        void update(ref(db, `devices/${active.deviceId}/phoneAlert`), {
+          status: "seen",
+          ackAt: Date.now(),
+          ackBy: "auto",
+        }).catch(() => {});
+      }
     }, 120_000);
-  }, [phoneAlert, selected, startPcTone, stopPcTone]);
+  }, [phoneAlerts, deviceList, startPcTone, stopPcTone]);
 
   useEffect(() => {
     return () => {
       stopPcTone();
       if (autoStopRef.current) window.clearTimeout(autoStopRef.current);
-      activeAlertAtRef.current = null;
+      activeAlertRef.current = null;
     };
   }, [stopPcTone]);
 
+  // ---- Pairing / unlinking / labels ---------------------------------------
   async function claim() {
     const cleaned = code.trim();
     if (!/^\d{6}$/.test(cleaned)) {
@@ -313,11 +471,21 @@ export function useDashboard() {
       if (pairing.expiresAt && pairing.expiresAt < Date.now())
         throw new Error("Code expired — reopen the app on the phone.");
       if (!pairing.deviceId) throw new Error("Pairing record is incomplete.");
-      await set(ref(db, `users/${user.uid}/devices/${pairing.deviceId}`), true);
+
+      // Link the phone under the owner node. New entries are objects so they
+      // can carry pair order + label; a phone that was already linked keeps
+      // its place and name.
+      const entryRef = ref(db, `users/${user.uid}/devices/${pairing.deviceId}`);
+      const existing = (await get(entryRef)).val();
+      if (!existing || typeof existing !== "object") {
+        await set(entryRef, { addedAt: Date.now() });
+      }
       // Proof of pairing the phone can trust; a console reset removes it, which
       // makes the app return to pairing mode instead of showing "linked" forever.
       await set(ref(db, `devices/${pairing.deviceId}/pairedAt`), Date.now());
       await update(ref(db, `pairing/${cleaned}`), { used: true });
+      setSelected(pairing.deviceId);
+      setAddingDevice(false);
       setCode("");
       showNotice("Device paired.", "ok");
     } catch (err) {
@@ -327,26 +495,61 @@ export function useDashboard() {
     }
   }
 
-  // One-device mode: unpairing the active phone returns the console to the
-  // pairing screen. A command is sent first so the phone itself drops back to
-  // pairing mode (clears shared data, stops services, shows a fresh code) —
-  // removing only the console bookmark left the phone "linked" forever.
+  // Unpairing the open phone returns the console to that phone's pairing
+  // screen, or to the next linked phone when there is one. A command is sent
+  // first so the phone itself drops back to pairing mode (clears shared data,
+  // stops services, shows a fresh code).
   async function unpair() {
     if (!selected || !user) return;
-    if (!window.confirm("Unpair this phone? It will clear shared data, go offline and show a new pairing code.")) return;
+    const target = selected;
+    const device = deviceList.find((d) => d.id === target);
+    const name = device ? deviceDisplayName(device, deviceList.length > 1) : "this phone";
+    const ok = window.confirm(
+      `Unpair ${name}? It will clear shared data on this console, go offline on the phone and show a new pairing code.`
+    );
+    if (!ok) return;
     try {
       const cmd = crypto.randomUUID();
-      await update(ref(db, `devices/${selected}/commands/${cmd}`), {
+      await update(ref(db, `devices/${target}/commands/${cmd}`), {
         type: "unpair",
         payload: {},
         status: "pending",
         createdAt: Date.now(),
       });
-      await remove(ref(db, `users/${user.uid}/devices/${selected}`));
-      setSelected(null);
-      showNotice("Device unpaired. Enter the new code shown on the phone.", "ok");
+      await remove(ref(db, `users/${user.uid}/devices/${target}`));
+      const remaining = deviceList.filter((d) => d.id !== target);
+      setSelected(remaining[0]?.id ?? null);
+      showNotice(
+        remaining.length
+          ? `Unpaired ${name}.`
+          : "Device unpaired. Enter the new code shown on the phone.",
+        "ok"
+      );
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Could not unpair.", "err");
+    }
+  }
+
+  async function renameDevice(id: string, raw: string) {
+    if (!user) return;
+    const clean = raw.trim().replace(/\s+/g, " ").slice(0, 32);
+    try {
+      const entryRef = ref(db, `users/${user.uid}/devices/${id}`);
+      const snap = await get(entryRef);
+      if (!snap.exists()) return;
+      const cur = snap.val();
+      if (clean) {
+        if (cur && typeof cur === "object") await update(entryRef, { label: clean });
+        else await set(entryRef, { addedAt: 0, label: clean }); // legacy `true` entry
+      } else if (cur && typeof cur === "object") {
+        await update(entryRef, { label: null });
+      }
+      setDeviceList((prev) =>
+        prev.map((d) => (d.id === id ? { ...d, label: clean || null } : d))
+      );
+      showNotice(clean ? `Renamed to ${clean}.` : "Custom name cleared.", "ok");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Could not rename device.", "err");
     }
   }
 
@@ -440,32 +643,61 @@ export function useDashboard() {
     }
   }
 
-  const active = selected ? devices[selected] : undefined;
+  const selectedDevice = selected ? deviceList.find((d) => d.id === selected) ?? null : null;
+  const active = selectedDevice?.meta;
+  // With one phone the masthead keeps its original name; with several, two
+  // phones both called "Notes phone" would be indistinguishable, so fall back
+  // to the model until the owner renames them.
+  const activeName = selectedDevice ? deviceDisplayName(selectedDevice, deviceList.length > 1) : "";
+  const alarmDevice = pcAlarm ? deviceList.find((d) => d.id === pcAlarm.deviceId) : undefined;
+  const pcAlarmView: PcAlarm | null = pcAlarm
+    ? {
+        ...pcAlarm,
+        name: alarmDevice ? deviceDisplayName(alarmDevice, deviceList.length > 1) : "Phone",
+      }
+    : null;
+
+  const bound = selected !== null && boundDevice === selected;
+  const viewPresence = bound ? presence : {};
+  const viewListener = bound ? listener : {};
+  const viewCurrent = bound ? current : null;
+  const viewTrail = bound ? trail : [];
+  const viewPolicy = bound ? policy : {};
+  const viewSmsDebug = bound ? smsDebug : null;
+  const viewTriggers = bound ? triggers : null;
+  const viewSharingFlag = bound ? sharingFlag : null;
+  const viewLocDebug = bound ? locDebug : null;
+  const viewDebugError = bound ? debugError : null;
+  const viewAlertState = bound ? alertState : null;
+  const viewPinInput = bound ? pinInput : "";
 
   return {
     checking,
-    devices,
+    deviceList,
+    activeId: selected,
+    activeName,
     active,
-    presence,
-    listener,
-    current,
-    trail,
-    policy,
-    smsDebug,
-    triggers,
-    phoneAlert,
-    sharingFlag,
-    locDebug,
-    debugError,
-    alertState,
-    pcAlarmActive,
+    addingDevice,
+    summaries,
+    presence: viewPresence,
+    listener: viewListener,
+    current: viewCurrent,
+    trail: viewTrail,
+    policy: viewPolicy,
+    smsDebug: viewSmsDebug,
+    triggers: viewTriggers,
+    pcAlarm: pcAlarmView,
+    sharingFlag: viewSharingFlag,
+    locDebug: viewLocDebug,
+    debugError: viewDebugError,
+    alertState: viewAlertState,
     soundReady,
     now,
     showTrail,
     setShowTrail,
     code,
     setCode,
-    pinInput,
+    pinInput: viewPinInput,
     setPinInput,
     notice,
     noticeTone,
@@ -473,6 +705,16 @@ export function useDashboard() {
     busy,
     alertBusy,
     onPair: () => void claim(),
+    onStartAddDevice: () => {
+      setCode("");
+      setAddingDevice(true);
+    },
+    onCancelAddDevice: () => {
+      setAddingDevice(false);
+      setCode("");
+    },
+    onSelectDevice: (id: string) => setSelected(id),
+    onRenameDevice: (id: string, label: string) => void renameDevice(id, label),
     onUnpair: () => void unpair(),
     onSendAlert: () => {
       if (selected) void sendAlert(selected);
@@ -488,7 +730,10 @@ export function useDashboard() {
     },
     onStopPhoneAlarm: () => stopPhoneAlarm("console"),
     onEnablePcSound: () => void enablePcSound(),
-    onOpenPhotos: () => router.push("/dashboard/media"),
+    onOpenPhotos: () =>
+      router.push(
+        selected ? `/dashboard/media?device=${encodeURIComponent(selected)}` : "/dashboard/media"
+      ),
     onSignOut: () => void signOut(auth),
   };
 }

@@ -33,6 +33,15 @@ export type SmsDebug = { at?: number; sender?: string; body?: string; result?: s
 export type Triggers = { sms?: boolean; at?: number };
 export type PhoneAlert = { at?: number; status?: string; kind?: string; ackAt?: number };
 
+/** One linked phone as shown in the console (label + order live in the owner's node). */
+export type DeviceInfo = { id: string; meta: Meta; label: string | null; addedAt: number };
+
+/** Tiny always-on status for the device switcher (presence + listener only). */
+export type DeviceSummary = { presence?: Presence; listener?: ListenerState };
+
+/** An active reverse-siren (phone asked the PC to ring). */
+export type PcAlarm = { deviceId: string; at: number; name: string };
+
 export type LocDebug = {
   alive?: boolean;
   at?: number;

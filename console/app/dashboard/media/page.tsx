@@ -14,6 +14,14 @@ import {
   IconX,
   LogoMark,
 } from "@/components/icons";
+import { DeviceSwitcher } from "@/components/dashboard/DeviceSwitcher";
+import type { DeviceInfo } from "@/components/dashboard/types";
+import {
+  deviceDisplayName,
+  parseDeviceEntries,
+  readDeviceParam,
+  writeDeviceParam,
+} from "@/lib/devices";
 import { ago, formatBytes } from "@/lib/format";
 
 type Media = {
@@ -25,7 +33,6 @@ type Media = {
   ts?: number;
   facing?: string;
 };
-type Device = { id: string; name?: string };
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -35,7 +42,7 @@ export default function MediaPage() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [checking, setChecking] = useState(true);
-  const [devices, setDevices] = useState<Device[]>([]);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selected, setSelected] = useState("");
   const [media, setMedia] = useState<(Media & { id: string })[]>([]);
   const [todayCount, setTodayCount] = useState(0);
@@ -65,21 +72,46 @@ export default function MediaPage() {
 
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
     const unsub = onValue(ref(db, `users/${user.uid}/devices`), async (snap) => {
-      const ids = Object.keys((snap.val() as Record<string, boolean> | null) ?? {});
+      const parsed = parseDeviceEntries(snap.val());
       const list = await Promise.all(
-        ids.map(async (id) => {
-          const m = (await get(ref(db, `devices/${id}/meta`))).val() as { name?: string } | null;
-          return { id, name: m?.name };
+        parsed.map(async (entry) => {
+          const metaSnap = await get(ref(db, `devices/${entry.id}/meta`));
+          return {
+            id: entry.id,
+            meta: (metaSnap.val() ?? {}) as DeviceInfo["meta"],
+            label: entry.label,
+            addedAt: entry.addedAt,
+          } satisfies DeviceInfo;
         })
       );
+      if (cancelled) return;
       setDevices(list);
-      setSelected((prev) => (prev && ids.includes(prev) ? prev : ids[0] ?? ""));
+      setSelected((prev) => {
+        if (prev && list.some((d) => d.id === prev)) return prev;
+        const wanted = readDeviceParam();
+        if (wanted && list.some((d) => d.id === wanted)) return wanted;
+        return list[0]?.id ?? "";
+      });
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [user]);
 
+  // Keep Photos on the same phone as the dashboard via `?device=`.
   useEffect(() => {
+    if (!user) return;
+    if (selected) writeDeviceParam(selected);
+  }, [selected, user]);
+
+  useEffect(() => {
+    // Clear the previous phone's gallery before loading the newly chosen one.
+    setMedia([]);
+    setTodayCount(0);
+    setLightbox(null);
     if (!selected) return;
     const unsub = onValue(ref(db, `devices/${selected}/media`), (snap) => {
       const value = (snap.val() ?? {}) as Record<string, Media>;
@@ -158,13 +190,25 @@ export default function MediaPage() {
 
   const remaining = Math.max(0, PHOTO_CAP - todayCount);
   const lightboxItem = lightbox ? media.find((m) => (m.data || m.thumb) === lightbox) : undefined;
+  const multiple = devices.length > 1;
+  const selectedDevice = devices.find((d) => d.id === selected);
+  const selectedName = selectedDevice
+    ? deviceDisplayName(selectedDevice, multiple)
+    : "No device paired";
+  const dashHref = selected ? `/dashboard?device=${encodeURIComponent(selected)}` : "/dashboard";
+  const tabs = devices.map((d) => ({
+    id: d.id,
+    name: deviceDisplayName(d, multiple),
+    model: d.meta.model,
+    detail: d.label ? d.meta.model ?? "Paired phone" : d.meta.name ?? "Phone",
+  }));
 
   return (
     <div className="relative flex min-h-screen flex-col">
       <header className="sticky top-0 z-40 border-b border-line bg-[rgba(5,8,13,0.84)] backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1320px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
           <a
-            href="/dashboard"
+            href={dashHref}
             className="flex min-w-0 items-center gap-2.5 rounded-xl"
             aria-label="Guardian dashboard"
           >
@@ -176,7 +220,7 @@ export default function MediaPage() {
           </a>
           <button
             type="button"
-            onClick={() => router.push("/dashboard")}
+            onClick={() => router.push(dashHref)}
             className="btn-ghost h-10 min-h-0 px-3.5"
           >
             <IconArrowLeft className="h-4 w-4" />
@@ -198,6 +242,17 @@ export default function MediaPage() {
             {todayCount} of {PHOTO_CAP} today
           </p>
         </div>
+
+        {multiple && (
+          <div className="mt-5">
+            <DeviceSwitcher
+              tabs={tabs}
+              activeId={selected}
+              onSelect={setSelected}
+              now={Date.now()}
+            />
+          </div>
+        )}
 
         {notice && (
           <div
@@ -227,8 +282,13 @@ export default function MediaPage() {
               <div className="min-w-0">
                 <p className="eyebrow">Phone</p>
                 <p className="mt-2 truncate text-base font-semibold text-mist-50">
-                  {devices[0]?.name ?? (devices[0] ? devices[0].id.slice(0, 8) : "No device paired")}
+                  {selectedName}
                 </p>
+                {selectedDevice?.meta.model && selectedDevice.label && (
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-mist-500">
+                    {selectedDevice.meta.model}
+                  </p>
+                )}
               </div>
               <fieldset>
                 <legend className="eyebrow">Camera</legend>

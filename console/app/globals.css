@@ -110,6 +110,22 @@ body {
   animation: gd-rise 0.22s ease-out both;
 }
 
+/* ---- Phone switcher rail: quiet horizontal scrollbar ---- */
+.gd-scroll-x {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 172, 205, 0.28) transparent;
+}
+.gd-scroll-x::-webkit-scrollbar {
+  height: 4px;
+}
+.gd-scroll-x::-webkit-scrollbar-track {
+  background: transparent;
+}
+.gd-scroll-x::-webkit-scrollbar-thumb {
+  background: rgba(148, 172, 205, 0.28);
+  border-radius: 9999px;
+}
+
 /* ---- Leaflet: night basemap chrome ---- */
 .leaflet-container {
   /* Own stacking context so Leaflet panes (z-index 400–1000) never paint over the sticky header. */
