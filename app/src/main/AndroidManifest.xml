@@ -10,11 +10,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- ===== Runtime permissions: asked once during onboarding (PLAN.md §5) ===== -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- "Allow all the time": needed so an on-demand fix can be taken while
+         Notes is in the background. Granted from app settings on Android 11+. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
@@ -57,10 +61,18 @@
             android:exported="false"
             android:foregroundServiceType="location" />
 
+        <!-- Command listener: specialUse on Android 14+ (no camera/location
+             access while idle, no privacy indicator, no dataSync 6 h cap,
+             allowed from BOOT_COMPLETED on Android 15). camera|dataSync remain
+             declared only for the short camera session and older releases. -->
         <service
             android:name=".CommandForegroundService"
             android:exported="false"
-            android:foregroundServiceType="camera|dataSync" />
+            android:foregroundServiceType="camera|dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains the paired-dashboard command channel so on-demand requests (photo capture, one-shot location, siren alert, temporary live-location window) reach the phone while the app is in the background. Holds no camera, microphone or location access while idle." />
+        </service>
 
         <activity
             android:name=".FullScreenAlertActivity"

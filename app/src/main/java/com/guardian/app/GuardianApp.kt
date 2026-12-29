@@ -26,6 +26,7 @@ class GuardianApp : Application() {
         // Must run before any other database access.
         runCatching { Firebase.database.setPersistenceEnabled(true) }
         CrashLog.install(this)
+        AppVisibility.install(this)
         if (CrashLog.hasPending(this)) uploadAsSoonAsSignedIn()
     }
 

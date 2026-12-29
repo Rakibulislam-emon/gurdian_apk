@@ -38,6 +38,27 @@ const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 const DAY = 24 * 60 * 60 * 1000;
 const PHOTO_CAP = 10;
 
+type PhotoCmd = {
+  status: string;
+  errorCode?: string;
+  createdAt: number;
+  expiresAt?: number;
+};
+
+/** Plain-language reason for a failed photo command. Old APKs send raw text. */
+function photoErrorText(code?: string): string {
+  switch (code) {
+    case "CAMERA_BLOCKED":
+      return "The phone blocked the camera while Notes was in the background. On Android 14+, open Notes on the phone, keep it on screen and tap Take photo again.";
+    case "QUOTA_EXCEEDED":
+      return "The phone already took 10 photos today.";
+    case "NO_PERMISSION":
+      return "Camera permission is not granted on the phone. Open Notes → tap the title ×4 → Grant camera permission.";
+    default:
+      return code ? `The phone reported: ${code}` : "The phone could not take the photo.";
+  }
+}
+
 export default function MediaPage() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
@@ -51,6 +72,7 @@ export default function MediaPage() {
   const [noticeTone, setNoticeTone] = useState<"ok" | "err">("ok");
   const [lightbox, setLightbox] = useState<string | null>(null);
   const [facing, setFacing] = useState<"back" | "front">("back");
+  const [photoCmd, setPhotoCmd] = useState<PhotoCmd | null>(null);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("guardian_facing");
@@ -122,6 +144,40 @@ export default function MediaPage() {
         .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
       setMedia(all);
       setTodayCount(all.filter((m) => (m.ts ?? 0) > now - DAY).length);
+    });
+    return unsub;
+  }, [selected]);
+
+  // Latest photo request for the chosen phone, so a refusal (for example a
+  // camera blocked in the background on Android 14+) is shown instead of
+  // leaving "Waiting for the phone" forever.
+  useEffect(() => {
+    setPhotoCmd(null);
+    if (!selected) return;
+    const unsub = onValue(ref(db, `devices/${selected}/commands`), (snap) => {
+      const value = (snap.val() ?? {}) as Record<
+        string,
+        {
+          type?: string;
+          status?: string;
+          errorCode?: string;
+          createdAt?: number;
+          expiresAt?: number;
+        }
+      >;
+      const latest = Object.values(value)
+        .filter((c) => c.type === "photo")
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
+      setPhotoCmd(
+        latest
+          ? {
+              status: latest.status ?? "pending",
+              errorCode: latest.errorCode,
+              createdAt: latest.createdAt ?? 0,
+              expiresAt: latest.expiresAt,
+            }
+          : null
+      );
     });
     return unsub;
   }, [selected]);
@@ -333,6 +389,37 @@ export default function MediaPage() {
               <p className="text-xs leading-relaxed text-mist-500">
                 {remaining} left today · requests expire after 60 s.
               </p>
+              {photoCmd &&
+                (() => {
+                  const nowMs = Date.now();
+                  const waiting = photoCmd.status === "pending" || photoCmd.status === "running";
+                  const expired = waiting && nowMs - photoCmd.createdAt > 70_000;
+                  if (waiting) {
+                    return (
+                      <p
+                        className={`max-w-xs text-left text-xs leading-relaxed lg:text-right ${
+                          expired ? "text-warn" : "text-mist-400"
+                        }`}
+                      >
+                        {expired
+                          ? "No answer from the phone — the request expired after 60 s."
+                          : "Waiting for the phone to capture…"}
+                      </p>
+                    );
+                  }
+                  if (
+                    photoCmd.status === "failed" &&
+                    nowMs - photoCmd.createdAt < 10 * 60_000
+                  ) {
+                    return (
+                      <p className="flex max-w-xs items-start gap-1.5 text-left text-xs leading-relaxed text-danger lg:text-right">
+                        <IconAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{photoErrorText(photoCmd.errorCode)}</span>
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
             </div>
           </div>
         </section>

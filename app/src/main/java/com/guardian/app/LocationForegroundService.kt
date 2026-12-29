@@ -1,8 +1,8 @@
 package com.guardian.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -22,7 +22,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.FusedLocationProviderClient
-import com.google.android.gms.location.LocationAvailability
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -32,18 +31,20 @@ import com.google.android.gms.tasks.CancellationTokenSource
 import com.google.firebase.Firebase
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
-import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
 import com.google.firebase.database.database
 
 /**
- * Visible, consent-based location sharing. No hidden behaviour: an ongoing
- * notification is present whenever this service runs, and it can be stopped
- * from the notification or the app screen.
+ * Live mode only: a short, time-boxed, visible location session.
  *
- * Every start/stop/error/fix is also written (a few small fields) to
- * `devices/{id}/debug/location`, so a phone where the map stays empty can be
- * diagnosed from the console without adb.
+ * Started when the console switches Live mode on (`policy.liveUntil` in the
+ * future) while sharing is enabled, and stopped the moment that window ends,
+ * the console turns Live mode off, or sharing is switched off on the phone.
+ *
+ * There is no idle tracking any more: when Live mode is off this service is
+ * not running and no location request exists, so Android shows no location
+ * privacy indicator. One-off "Get location now" requests do not use this
+ * service at all (see OneShotLocation).
  */
 class LocationForegroundService : Service() {
 
@@ -51,29 +52,22 @@ class LocationForegroundService : Service() {
     private lateinit var callback: LocationCallback
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
-
+    private var policyListener: ValueEventListener? = null
     private var currentRequest: LocationRequest? = null
-    private var mode = "idle"
-    private var liveUntil = 0L
-    private var writesSincePrune = 0
-    private var lastSpeed = 0f
-    private var fixCount = 0
-    private var initialFixRequested = false
     private var platformListener: android.location.LocationListener? = null
     private var platformRegistered = false
-    private var policyListener: ValueEventListener? = null
+    private var foregroundStarted = false
+    private var updatesStarted = false
+    private var liveUntil = 0L
 
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            writePresence()
-            handler.postDelayed(this, HEARTBEAT_MS)
-        }
+    private val stopRunnable = Runnable {
+        // Window elapsed: clear the stale timestamp so both sides agree.
+        DeviceOps.clearExpiredLiveUntil(this)
+        stopSelf()
     }
 
     override fun onCreate() {
         super.onCreate()
-        // Never let a missing/odd Play Services install crash the whole app:
-        // fall back to the platform LocationManager below.
         fused = runCatching { LocationServices.getFusedLocationProviderClient(this) }
             .onFailure { diagError("fusedInit", it) }
             .getOrNull()
@@ -82,30 +76,18 @@ class LocationForegroundService : Service() {
                 diag("callbackAt" to System.currentTimeMillis(), "available" to true)
                 result.locations.lastOrNull()?.let { onLocation(it) }
             }
-
-            override fun onLocationAvailability(availability: LocationAvailability) {
-                diag(
-                    "available" to availability.isLocationAvailable,
-                    "availabilityAt" to System.currentTimeMillis()
-                )
-            }
         }
-        createChannel()
-        acquireWakeLock()
+        NotesNotifications.ensureChannel(this)
         observePolicy()
-        GuardianPrefs.setLocationServiceSeen(this)
         diag(
             "onCreateAt" to System.currentTimeMillis(),
             "alive" to true,
+            "mode" to "live",
             "fusedOk" to (fused != null),
-            "fine" to hasPermission(android.Manifest.permission.ACCESS_FINE_LOCATION),
-            "coarse" to hasPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION),
+            "fine" to hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
+            "coarse" to hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
+            "bgLocation" to LocationStore.hasBackgroundLocation(this),
             "locationEnabled" to systemLocationEnabled(),
-            "gpsEnabled" to providerEnabled(LocationManager.GPS_PROVIDER),
-            "networkEnabled" to providerEnabled(LocationManager.NETWORK_PROVIDER),
-            "ignoringBatteryOpt" to ignoringBatteryOptimizations(),
-            "sdk" to Build.VERSION.SDK_INT,
-            "model" to "${Build.MANUFACTURER} ${Build.MODEL}",
             "fgError" to "",
             "requestError" to "",
             "lastError" to ""
@@ -113,19 +95,29 @@ class LocationForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        diag("startAt" to System.currentTimeMillis(), "alive" to true)
+        val fromIntent = intent?.getLongExtra(EXTRA_LIVE_UNTIL, 0L) ?: 0L
+        if (fromIntent > liveUntil) liveUntil = fromIntent
+
+        if (!GuardianPrefs.isSharing(this) || liveUntil <= System.currentTimeMillis()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!startAsForeground()) {
             stopSelf()
             return START_NOT_STICKY
         }
+        isLiveRunning = true
+        acquireWakeLock()
         runCatching { startLocationUpdates() }
             .onFailure { diagError("startLocationUpdates", it) }
-        handler.removeCallbacks(heartbeat)
-        handler.post(heartbeat)
-        return START_STICKY
+        scheduleStop()
+        writePresence()
+        LocationStore.snapshot(this)
+        return START_NOT_STICKY
     }
 
     private fun startAsForeground(): Boolean {
+        if (foregroundStarted) return true
         val notification = buildNotification()
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -137,7 +129,8 @@ class LocationForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-            diag("fgOk" to true, "fgError" to "")
+            foregroundStarted = true
+            diag("fgOk" to true, "fgError" to "", "mode" to "live")
             true
         } catch (e: Exception) {
             diag("fgOk" to false, "fgError" to (e.javaClass.simpleName + ": " + e.message))
@@ -154,165 +147,125 @@ class LocationForegroundService : Service() {
             this, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, NotesNotifications.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("Notes sync active")
-            .setContentText("Location tags updating in the background")
+            .setContentText("Live location sharing is on")
             .setContentIntent(pending)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Background sync",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply { description = "Shown while Notes sync is active" }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-    }
-
     private fun acquireWakeLock() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "guardian:location").apply {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "guardian:live").apply {
             setReferenceCounted(false)
-            acquire()
+            // Never hold longer than a live window; the service also stops itself.
+            acquire(MAX_LIVE_MS + 60_000L)
         }
     }
 
-    /** Live mode is a time-boxed policy written by the console. */
+    /** Live mode / siren code are written by the console under policy. */
     private fun observePolicy() {
+        if (policyListener != null) return
         val deviceId = GuardianPrefs.deviceId(this)
         val policyRef = Firebase.database.reference
             .child("devices").child(deviceId).child("policy")
-        // Keep the last policy (incl. the siren code) on disk for offline use.
         runCatching { policyRef.keepSynced(true) }
-        policyListener = object : ValueEventListener {
+        val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                liveUntil = snapshot.child("liveUntil").getValue(Long::class.java) ?: 0L
                 snapshot.child("sirenPin").getValue(String::class.java)
                     ?.let { GuardianPrefs.setSirenPin(this@LocationForegroundService, it) }
-                runCatching { startLocationUpdates() } // rebuild cadence if the mode changed
+                // Absent node = no policy written yet; keep the window from the
+                // start intent instead of treating it as "off".
+                if (snapshot.hasChild("liveUntil")) {
+                    liveUntil = snapshot.child("liveUntil").getValue(Long::class.java) ?: 0L
+                }
+                val wanted = GuardianPrefs.isSharing(this@LocationForegroundService) &&
+                    liveUntil > System.currentTimeMillis()
+                if (!wanted) {
+                    if (liveUntil in 1..System.currentTimeMillis()) DeviceOps.clearExpiredLiveUntil(this@LocationForegroundService)
+                    stopSelf()
+                } else {
+                    scheduleStop()
+                }
             }
-            override fun onCancelled(error: DatabaseError) { /* ignore */ }
+
+            override fun onCancelled(error: DatabaseError) { /* keep the window we have */ }
         }
-        policyRef.addValueEventListener(policyListener!!)
+        policyListener = listener
+        policyRef.addValueEventListener(listener)
     }
 
-    private fun cadence(): Long {
-        val now = System.currentTimeMillis()
-        val batteryLow = isBatteryLow()
-        return when {
-            liveUntil > now -> LIVE_INTERVAL
-            batteryLow -> LOW_BATTERY_INTERVAL
-            mode == "moving" -> MOVING_INTERVAL
-            else -> IDLE_INTERVAL
-        }
+    private fun scheduleStop() {
+        handler.removeCallbacks(stopRunnable)
+        val left = (liveUntil - System.currentTimeMillis()).coerceAtLeast(0L)
+        handler.postDelayed(stopRunnable, left + 500L)
     }
-
-    private fun displacement(): Float = if (liveUntil > System.currentTimeMillis()) 0f else 50f
 
     @SuppressLint("MissingPermission")
     private fun startLocationUpdates() {
-        val now = System.currentTimeMillis()
-        val nextMode = when {
-            liveUntil > now -> "live"
-            mode == "moving" -> "moving"
-            else -> "idle"
-        }
-        val interval = cadence()
-        if (currentRequest != null && nextMode == mode && currentRequest!!.intervalMillis == interval) return
-
-        mode = nextMode
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, interval)
-            .setMinUpdateIntervalMillis(minOf(interval, 5000L))
-            .setMinUpdateDistanceMeters(displacement())
+        if (updatesStarted) return
+        updatesStarted = true
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LIVE_INTERVAL)
+            .setMinUpdateIntervalMillis(10_000L)
+            .setMinUpdateDistanceMeters(0f)
             .setWaitForAccurateLocation(false)
             .build()
-
         currentRequest = request
         val client = fused
         if (client == null) {
             diag("requestOk" to false, "requestError" to "fused unavailable - using platform GPS")
-            requestPlatformFallback(interval)
+            requestPlatformFallback()
         } else {
             try {
-                client.removeLocationUpdates(callback)
                 client.requestLocationUpdates(request, callback, Looper.getMainLooper())
                 diag(
-                    "requestAt" to now,
+                    "requestAt" to System.currentTimeMillis(),
                     "requestOk" to true,
                     "requestError" to "",
-                    "mode" to mode,
-                    "intervalMs" to interval
+                    "mode" to "live",
+                    "intervalMs" to LIVE_INTERVAL
                 )
+                requestQuickFirstFix(client)
             } catch (e: Exception) {
                 diag("requestOk" to false, "requestError" to (e.javaClass.simpleName + ": " + e.message))
                 diagError("requestLocationUpdates", e)
-                requestPlatformFallback(interval)
+                requestPlatformFallback()
             }
         }
-        if (!initialFixRequested) {
-            initialFixRequested = true
-            requestInitialFix()
-        }
-        writePresence()
-    }
-
-    /**
-     * An idle request only fires after 50 m of movement, so a phone sitting on
-     * a desk could wait a long time for its very first point. Ask for a fresh
-     * fix once on start; also use the last cached point if it is recent.
-     */
-    @SuppressLint("MissingPermission")
-    private fun requestInitialFix() {
-        val client = fused
-        if (client != null) {
-            runCatching {
-                client.lastLocation.addOnSuccessListener { loc ->
-                    if (loc != null && System.currentTimeMillis() - loc.time < 15 * 60 * 1000L) {
-                        diag("initialSource" to "lastLocation")
-                        onLocation(loc)
-                    }
-                }
-            }.onFailure { diagError("lastLocation", it) }
-            runCatching {
-                val request = CurrentLocationRequest.Builder()
-                    .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
-                    .setMaxUpdateAgeMillis(30_000L)
-                    .build()
-                val token = CancellationTokenSource()
-                handler.postDelayed({ runCatching { token.cancel() } }, 45_000L)
-                client.getCurrentLocation(request, token.token)
-                    .addOnSuccessListener { loc ->
-                        if (loc != null) {
-                            diag("initialSource" to "getCurrentLocation")
-                            onLocation(loc)
-                        }
-                    }
-                    .addOnFailureListener { e -> diagError("getCurrentLocation", e) }
-            }.onFailure { diagError("getCurrentLocationCall", it) }
-        }
-        // Platform last-known point as well: it works even without Play Services.
-        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        // A very recent cached point gives the map something right away while
+        // the first fresh live fix is on its way.
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-            val loc = runCatching { lm.getLastKnownLocation(provider) }.getOrNull() ?: continue
-            if (System.currentTimeMillis() - loc.time < 15 * 60 * 1000L) {
-                diag("initialSource" to "platform:$provider")
+            val loc = runCatching { lm?.getLastKnownLocation(provider) }.getOrNull() ?: continue
+            if (System.currentTimeMillis() - loc.time < 60_000L) {
                 onLocation(loc)
                 break
             }
         }
     }
 
-    /**
-     * Fallback for phones where Google's fused provider is missing or refuses
-     * the request (some Xiaomi/Honor ROMs): listen to GPS/NETWORK directly.
-     */
     @SuppressLint("MissingPermission")
-    private fun requestPlatformFallback(interval: Long) {
+    private fun requestQuickFirstFix(client: FusedLocationProviderClient) {
+        runCatching {
+            val request = CurrentLocationRequest.Builder()
+                .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+                .setMaxUpdateAgeMillis(10_000L)
+                .build()
+            val token = CancellationTokenSource()
+            handler.postDelayed({ runCatching { token.cancel() } }, 30_000L)
+            client.getCurrentLocation(request, token.token)
+                .addOnSuccessListener { loc -> if (loc != null) onLocation(loc) }
+                .addOnFailureListener { e -> diagError("getCurrentLocation", e) }
+        }.onFailure { diagError("getCurrentLocationCall", it) }
+    }
+
+    /** Fallback for phones where the fused provider is unavailable or refuses. */
+    @SuppressLint("MissingPermission")
+    private fun requestPlatformFallback() {
         if (platformRegistered) return
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         val listener = platformListener ?: object : android.location.LocationListener {
@@ -320,27 +273,22 @@ class LocationForegroundService : Service() {
                 diag("platformFix" to true)
                 onLocation(location)
             }
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
         }.also { platformListener = it }
-        val providers = mutableListOf<String>()
-        if (hasPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)) {
-            providers.add(LocationManager.GPS_PROVIDER)
-        }
-        if (hasPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ||
-            hasPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
-        ) {
-            providers.add(LocationManager.NETWORK_PROVIDER)
+        val fine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        val providers = buildList {
+            if (fine) add(LocationManager.GPS_PROVIDER)
+            if (fine || coarse) add(LocationManager.NETWORK_PROVIDER)
         }
         var any = false
         for (provider in providers) {
             runCatching {
                 if (lm.allProviders.contains(provider)) {
-                    lm.requestLocationUpdates(
-                        provider,
-                        minOf(interval, 60_000L),
-                        0f,
-                        listener,
-                        Looper.getMainLooper()
-                    )
+                    lm.requestLocationUpdates(provider, LIVE_INTERVAL, 0f, listener, Looper.getMainLooper())
                     any = true
                 }
             }.onFailure { diagError("platform:$provider", it) }
@@ -350,70 +298,14 @@ class LocationForegroundService : Service() {
     }
 
     private fun onLocation(location: Location) {
-        val speed = location.speed
-        val wasMoving = mode == "moving"
-        lastSpeed = speed
-        // speed-based motion classification; Activity Recognition can refine later
-        val nowMoving = speed >= MOVING_SPEED
-        if (nowMoving != wasMoving && liveUntil <= System.currentTimeMillis()) {
-            mode = if (nowMoving) "moving" else "idle"
-            runCatching { startLocationUpdates() }
-        }
-
-        val deviceId = GuardianPrefs.deviceId(this)
-        val ref = Firebase.database.reference.child("devices").child(deviceId)
-        val fix = mapOf(
-            "lat" to location.latitude,
-            "lng" to location.longitude,
-            "acc" to location.accuracy.toDouble(),
-            "speed" to speed.toDouble(),
-            "provider" to location.provider,
-            // `ts` is resolved by the server when the write arrives; `at` is the
-            // real capture time, so offline points keep their true timestamp.
-            "at" to System.currentTimeMillis(),
-            "ts" to ServerValue.TIMESTAMP
-        )
-        ref.child("location").child("current").setValue(fix)
-        val key = System.currentTimeMillis().toString().padStart(17, '0')
-        ref.child("location").child("trail").child(key).setValue(fix)
-        fixCount++
-        diag(
-            "fixAt" to System.currentTimeMillis(),
-            "fixCount" to fixCount,
-            "fixProvider" to location.provider,
-            "fixAcc" to location.accuracy.toDouble(),
-            "locationEnabled" to systemLocationEnabled()
-        )
-        writePresence()
-
-        if (++writesSincePrune >= PRUNE_EVERY) {
-            writesSincePrune = 0
-            pruneTrail(ref)
-        }
-    }
-
-    private fun pruneTrail(deviceRef: com.google.firebase.database.DatabaseReference) {
-        val cutoff = System.currentTimeMillis() - SEVEN_DAYS
-        deviceRef.child("location").child("trail")
-            .addListenerForSingleValueEvent(object : ValueEventListener {
-                override fun onDataChange(snapshot: DataSnapshot) {
-                    for (child in snapshot.children) {
-                        val at = child.child("at").getValue(Long::class.java)
-                        val ts = child.child("ts").getValue(Long::class.java) ?: continue
-                        if ((at ?: ts) < cutoff) child.ref.setValue(null)
-                    }
-                }
-                override fun onCancelled(error: DatabaseError) { /* ignore */ }
-            })
+        LocationStore.write(this, location, "live")
+        diag("mode" to "live", "intervalMs" to LIVE_INTERVAL)
     }
 
     private fun writePresence() {
         GuardianPrefs.setLocationServiceSeen(this)
-        Presence.heartbeat(this, mode)
+        Presence.heartbeat(this, Presence.currentMode(this))
     }
-
-    private fun isBatteryLow(): Boolean =
-        Presence.batteryPercent(this) < 20 && !Presence.isCharging(this)
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
@@ -423,26 +315,8 @@ class LocationForegroundService : Service() {
         return runCatching { LocationManagerCompat.isLocationEnabled(lm) }.getOrDefault(false)
     }
 
-    private fun providerEnabled(provider: String): Boolean {
-        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
-        return runCatching { lm.isProviderEnabled(provider) }.getOrDefault(false)
-    }
-
-    private fun ignoringBatteryOptimizations(): Boolean {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-        return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
-    }
-
-    /** Small, non-sensitive status fields under devices/{id}/debug/location. */
     private fun diag(vararg pairs: Pair<String, Any?>) {
-        runCatching {
-            val deviceId = GuardianPrefs.deviceId(this)
-            val payload = pairs.toMap().toMutableMap()
-            payload["at"] = ServerValue.TIMESTAMP
-            payload["version"] = BuildConfig.VERSION_NAME
-            Firebase.database.reference.child("devices").child(deviceId)
-                .child("debug").child("location").updateChildren(payload)
-        }
+        DeviceOps.debug(this, "location", *pairs)
     }
 
     private fun diagError(where: String, error: Throwable) {
@@ -452,14 +326,10 @@ class LocationForegroundService : Service() {
         )
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        diag("taskRemovedAt" to System.currentTimeMillis())
-        super.onTaskRemoved(rootIntent)
-    }
-
     override fun onDestroy() {
-        handler.removeCallbacks(heartbeat)
+        handler.removeCallbacksAndMessages(null)
         runCatching { currentRequest?.let { fused?.removeLocationUpdates(callback) } }
+        runCatching { fused?.removeLocationUpdates(callback) }
         if (platformRegistered) {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             platformListener?.let { l -> runCatching { lm?.removeUpdates(l) } }
@@ -470,37 +340,41 @@ class LocationForegroundService : Service() {
                 .child(GuardianPrefs.deviceId(this)).child("policy")
                 .removeEventListener(it)
         }
+        policyListener = null
         runCatching { wakeLock?.release() }
-        val stillWanted = GuardianPrefs.isSharing(this)
+        wakeLock = null
+        val stillWanted = GuardianPrefs.isSharing(this) && liveUntil > System.currentTimeMillis()
+        isLiveRunning = false
         GuardianPrefs.setLocationServiceSeen(this, 0L)
         diag(
             "alive" to false,
             "destroyedAt" to System.currentTimeMillis(),
             "normalStop" to !stillWanted,
-            "fixCount" to fixCount
+            "mode" to "live",
+            "intervalMs" to LIVE_INTERVAL
         )
-        // The command listener stays online for alerts, but location mode must
-        // not keep claiming "idle" when the location service is gone.
-        if (stillWanted) runCatching { Presence.heartbeat(this, "off") }
+        runCatching { LocationStore.snapshot(this) }
+        // Presence must stop claiming "live" the moment the service is gone.
+        runCatching { Presence.heartbeat(this, Presence.currentMode(this)) }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        const val CHANNEL_ID = "guardian_location"
         const val NOTIFICATION_ID = 1001
-        const val MOVING_INTERVAL = 2 * 60 * 1000L
-        const val IDLE_INTERVAL = 10 * 60 * 1000L
-        const val LOW_BATTERY_INTERVAL = 10 * 60 * 1000L
-        const val LIVE_INTERVAL = 20 * 1000L
-        const val HEARTBEAT_MS = 15 * 60 * 1000L
-        const val MOVING_SPEED = 1.4f // m/s
-        const val SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000L
-        const val PRUNE_EVERY = 50
+        const val EXTRA_LIVE_UNTIL = "liveUntil"
+        const val LIVE_INTERVAL = 20_000L
+        const val MAX_LIVE_MS = 45 * 60 * 1000L
 
-        fun start(context: Context) {
+        /** True while a Live mode location session is actually running. */
+        @Volatile
+        var isLiveRunning: Boolean = false
+            private set
+
+        fun startLive(context: Context, liveUntil: Long) {
             val intent = Intent(context, LocationForegroundService::class.java)
+                .putExtra(EXTRA_LIVE_UNTIL, liveUntil)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

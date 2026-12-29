@@ -1,15 +1,15 @@
 package com.guardian.app
 
+import android.Manifest
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
-import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -25,39 +25,49 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 /**
- * Listens for commands from the console. Runs as a camera-type foreground
- * service so on-demand photos also work while the screen is off.
+ * Listens for commands from the console.
+ *
+ * Runs as a `specialUse` foreground service: it never holds the camera,
+ * microphone or location, so Android shows no privacy indicator while the
+ * phone is idle. The camera type is added only for the seconds a requested
+ * photo is actually being taken (and reverted immediately afterwards), and
+ * "Get location now" takes one short fix without leaving any location
+ * request behind. Live mode is the only path that runs the location service,
+ * and only for its short, explicit time window.
  */
 class CommandForegroundService : LifecycleService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var commandListener: ChildEventListener? = null
-    private var pinListener: ValueEventListener? = null
+    private var policyListener: ValueEventListener? = null
     private var connectionListener: ValueEventListener? = null
     private var heartbeat: kotlinx.coroutines.Job? = null
     private val handled = mutableSetOf<String>()
-    private var foregroundType = 0
+    private var startedForeground = false
+    private var cameraPromoted = false
+    private var liveUntil = 0L
+    private val locationMutex = Mutex()
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
+        NotesNotifications.ensureChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        // Android 15+ forbids starting a dataSync FGS from BOOT_COMPLETED.
-        // If the system refuses, stop quietly instead of taking the process down.
-        // Already foreground: re-declaring a type while the app is in the
-        // background can be refused and would downgrade a live camera-type
-        // service to dataSync. Keep the type we were started with.
-        if (foregroundType != 0) {
+        if (startedForeground) {
             ensureSignedInAndListen()
             return START_STICKY
         }
+        // Android 15+ forbids starting dataSync / camera / location FGS types
+        // from BOOT_COMPLETED; specialUse is allowed. If the system refuses
+        // anyway, stop quietly instead of taking the process down.
         if (!startAsForeground()) {
             stopSelf()
             return START_NOT_STICKY
@@ -66,7 +76,21 @@ class CommandForegroundService : LifecycleService() {
         return START_STICKY
     }
 
-    private fun startAsForeground(): Boolean {
+    /**
+     * Only type this listener ever runs with while idle:
+     *  - Android 14+ : specialUse (no privacy indicator, no 6 h dataSync cap)
+     *  - Android 10–13: dataSync (specialUse does not exist there)
+     *  - Android 8–9 : manifest types, not passed explicitly
+     */
+    private fun baseForegroundType(): Int = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        else -> 0
+    }
+
+    private fun buildNotification(): Notification {
         val pending = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).apply {
@@ -74,44 +98,32 @@ class CommandForegroundService : LifecycleService() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        return androidx.core.app.NotificationCompat.Builder(this, NotesNotifications.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("Notes sync active")
             .setContentText("Reminders and sync are running")
             .setContentIntent(pending)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
             .build()
-        // Camera type keeps camera access alive while the app is in the background
-        // (dataSync alone is not enough, and Android 15 caps dataSync at 6 h/day).
-        // Started from the app's UI it is allowed to continue in the background.
-        val cameraGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-            this, android.Manifest.permission.CAMERA
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startForegroundWith(type: Int) {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && type != 0) {
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startAsForeground(): Boolean {
+        val wanted = baseForegroundType()
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val wanted = if (cameraGranted) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                foregroundType = wanted
-                try {
-                    startForeground(NOTIFICATION_ID, notification, wanted)
-                } catch (first: Exception) {
-                    // Background starts (e.g. from an FCM nudge) cannot use the
-                    // camera type; dataSync is allowed in that case.
-                    if (wanted != ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) {
-                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                        foregroundType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    } else {
-                        throw first
-                    }
-                }
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-                foregroundType = 1
-            }
+            startForegroundWith(wanted)
+            startedForeground = true
             true
         } catch (e: Exception) {
-            foregroundType = 0
             Log.w("GuardianCmd", "startForeground refused: ${e.message}")
             promptToOpen()
             false
@@ -127,7 +139,7 @@ class CommandForegroundService : LifecycleService() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val notification = androidx.core.app.NotificationCompat.Builder(this, NotesNotifications.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("Open Notes to resume sync")
             .setContentText("Tap to restore background sync after the restart")
@@ -135,25 +147,18 @@ class CommandForegroundService : LifecycleService() {
             .setAutoCancel(true)
             .build()
         runCatching {
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID + 5, notification)
+            getSystemService(android.app.NotificationManager::class.java)
+                .notify(NOTIFICATION_ID + 5, notification)
         }
-    }
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val channel = NotificationChannel(
-            CHANNEL_ID, "Background sync", NotificationManager.IMPORTANCE_LOW
-        ).apply { description = "Shown while Notes sync is active" }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        AlertNotification.ensureChannel(this)
     }
 
     private fun ensureSignedInAndListen() {
         scope.launch {
             try {
                 if (Firebase.auth.currentUser == null) Firebase.auth.signInAnonymously().await()
-                watchSirenPin()
+                watchPolicy()
                 listenForCommands()
+                applyLivePolicy()
             } catch (e: Exception) {
                 stopSelf()
             }
@@ -161,21 +166,53 @@ class CommandForegroundService : LifecycleService() {
     }
 
     /**
-     * Caches the siren code locally. The keypad must work with no internet, so
-     * the last value the console wrote is what the phone compares against.
+     * Caches the siren code locally (the keypad must work with no internet) and
+     * follows the console's Live mode window (`policy.liveUntil`).
      */
-    private fun watchSirenPin() {
-        if (pinListener != null) return
+    private fun watchPolicy() {
+        if (policyListener != null) return
         val ref = Firebase.database.reference
-            .child("devices").child(GuardianPrefs.deviceId(this)).child("policy").child("sirenPin")
+            .child("devices").child(GuardianPrefs.deviceId(this)).child("policy")
         runCatching { ref.keepSynced(true) }
-        pinListener = object : ValueEventListener {
+        val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                snapshot.getValue(String::class.java)?.let { GuardianPrefs.setSirenPin(this@CommandForegroundService, it) }
+                snapshot.child("sirenPin").getValue(String::class.java)
+                    ?.let { GuardianPrefs.setSirenPin(this@CommandForegroundService, it) }
+                liveUntil = snapshot.child("liveUntil").getValue(Long::class.java) ?: 0L
+                applyLivePolicy()
             }
             override fun onCancelled(error: DatabaseError) { /* keep the cached code */ }
         }
-        ref.addValueEventListener(pinListener!!)
+        policyListener = listener
+        ref.addValueEventListener(listener)
+    }
+
+    /**
+     * Live mode is the only thing that starts the location service. It runs
+     * for the console-written window and stops as soon as that window ends,
+     * the console turns it off, or sharing is switched off on the phone.
+     */
+    private fun applyLivePolicy() {
+        val now = System.currentTimeMillis()
+        val wanted = GuardianPrefs.isSharing(this) && liveUntil > now
+        if (wanted) {
+            if (!LocationForegroundService.isLiveRunning) {
+                try {
+                    LocationForegroundService.startLive(this, liveUntil)
+                } catch (e: Exception) {
+                    DeviceOps.debug(this, "location",
+                        "fgOk" to false,
+                        "fgError" to "${e.javaClass.simpleName}: ${e.message}",
+                        "mode" to "standby"
+                    )
+                }
+            }
+        } else {
+            if (LocationForegroundService.isLiveRunning) {
+                runCatching { LocationForegroundService.stop(this) }
+            }
+            if (liveUntil in 1..now) DeviceOps.clearExpiredLiveUntil(this)
+        }
     }
 
     private fun listenForCommands() {
@@ -200,7 +237,7 @@ class CommandForegroundService : LifecycleService() {
                         val asked = snapshot.child("payload/facing").getValue(String::class.java)
                         handlePhoto(id, if (asked == "front") "front" else "back")
                     }
-                    "location_now" -> handleLocationNow(id)
+                    "location_now" -> scope.launch { handleLocationNow(id) }
                     "alert" -> handleAlert(id)
                     "unpair" -> scope.launch {
                         // Drops back to pairing mode; clears shared data so the
@@ -247,9 +284,9 @@ class CommandForegroundService : LifecycleService() {
     }
 
     /**
-     * Proves to the console that the phone is alive. Presence is written by
-     * the command listener too (not only by the location service), so the
-     * phone shows online even when location sharing is off.
+     * Proves to the console that the phone is alive and reports the actual
+     * location mode ("off" / "standby" / "live"), so the dashboard never shows
+     * continuous tracking when nothing is running.
      */
     private fun publishHeartbeat(node: com.google.firebase.database.DatabaseReference) {
         runCatching {
@@ -258,13 +295,65 @@ class CommandForegroundService : LifecycleService() {
             )
             node.child("online").onDisconnect().setValue(false)
         }
-        val mode = if (GuardianPrefs.isSharing(this)) null else "off"
+        applyLivePolicy()
+        val mode = Presence.currentMode(this)
         runCatching { Presence.heartbeat(this, mode) }
+        runCatching { LocationStore.snapshot(this) }
+    }
+
+    /* ---------------- Photo (short camera session) ------------------------ */
+
+    /**
+     * Adds the camera foreground-service type for the length of one capture.
+     * Android 14+ refuses that type while the app is in the background, so a
+     * refusal is reported back and the capture is still attempted (it works
+     * when the app is visible, or on older Android within the FCM exemption).
+     */
+    private fun beginCameraCapture(): Boolean {
+        if (!startedForeground) return false
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        val cameraType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        return try {
+            startForegroundWith(cameraType)
+            cameraPromoted = true
+            true
+        } catch (e: Exception) {
+            Log.w("GuardianCmd", "camera FGS type refused: ${e.message}")
+            false
+        }
+    }
+
+    private fun endCameraCapture() {
+        if (!cameraPromoted) return
+        cameraPromoted = false
+        runCatching { startForegroundWith(baseForegroundType()) }
+    }
+
+    private fun photoErrorCode(e: Throwable, cameraTypeOk: Boolean): String {
+        val visible = AppVisibility.isVisible
+        // Expected on Android 10+ when the app is in the background and the
+        // system refused the temporary camera type: the camera is blocked by
+        // the while-in-use rule, which only opening Notes can lift on 14+.
+        return if (e is SecurityException ||
+            (!visible && !cameraTypeOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        ) {
+            "CAMERA_BLOCKED"
+        } else {
+            "CAMERA_ERROR:" + e.javaClass.simpleName + ":" + e.message
+        }
     }
 
     private fun handlePhoto(commandId: String, facing: String) {
         scope.launch {
-            val deviceId = GuardianPrefs.deviceId(this@CommandForegroundService)
+            val ctx = this@CommandForegroundService
+            val deviceId = GuardianPrefs.deviceId(ctx)
             val db = Firebase.database.reference.child("devices").child(deviceId)
             try {
                 val today = todayStart()
@@ -278,33 +367,91 @@ class CommandForegroundService : LifecycleService() {
                     return@launch
                 }
 
-                if (androidx.core.content.ContextCompat.checkSelfPermission(
-                        this@CommandForegroundService, android.Manifest.permission.CAMERA
-                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) !=
+                    PackageManager.PERMISSION_GRANTED
                 ) {
                     setStatus(commandId, "failed", "NO_PERMISSION")
                     return@launch
                 }
-                val photo = PhotoCapture.take(this@CommandForegroundService, this@CommandForegroundService, facing)
-                val mediaId = UUID.randomUUID().toString()
-                val node = mapOf(
-                    "data" to photo.data,
-                    "thumb" to photo.thumb,
-                    "w" to photo.width,
-                    "h" to photo.height,
-                    "bytes" to photo.bytes,
-                    "ts" to ServerValue.TIMESTAMP,
-                    "facing" to facing,
-                    "commandId" to commandId
-                )
-                db.child("media").child(mediaId).setValue(node).await()
-                setStatus(commandId, "done")
+                val cameraTypeOk = beginCameraCapture()
+                try {
+                    val photo = PhotoCapture.take(ctx, ctx, facing)
+                    val mediaId = UUID.randomUUID().toString()
+                    val node = mapOf(
+                        "data" to photo.data,
+                        "thumb" to photo.thumb,
+                        "w" to photo.width,
+                        "h" to photo.height,
+                        "bytes" to photo.bytes,
+                        "ts" to ServerValue.TIMESTAMP,
+                        "facing" to facing,
+                        "commandId" to commandId
+                    )
+                    db.child("media").child(mediaId).setValue(node).await()
+                    setStatus(commandId, "done")
+                } catch (e: Exception) {
+                    Log.e("CommandService", "photo capture failed", e)
+                    setStatus(commandId, "failed", photoErrorCode(e, cameraTypeOk))
+                } finally {
+                    endCameraCapture()
+                }
             } catch (e: Exception) {
-                android.util.Log.e("CommandService", "photo capture failed", e)
+                Log.e("CommandService", "photo command failed", e)
                 setStatus(commandId, "failed", e.javaClass.simpleName + ": " + e.message)
             }
         }
     }
+
+    /* ---------------- Location on demand ---------------------------------- */
+
+    /**
+     * Takes exactly one fresh fix for a console request and leaves nothing
+     * running behind it. Serialised so two quick requests cannot race.
+     */
+    private suspend fun handleLocationNow(commandId: String) {
+        locationMutex.withLock {
+            val ctx = this@CommandForegroundService
+            if (!GuardianPrefs.isSharing(ctx)) {
+                DeviceOps.setCommandStatus(ctx, commandId, "failed", "SHARING_OFF")
+                return
+            }
+            if (!LocationStore.hasPermission(ctx)) {
+                LocationStore.attemptFailed(ctx, "NO_PERMISSION")
+                DeviceOps.setCommandStatus(ctx, commandId, "failed", "NO_PERMISSION")
+                return
+            }
+            if (!LocationStore.systemLocationEnabled(ctx)) {
+                LocationStore.attemptFailed(ctx, "LOCATION_OFF")
+                DeviceOps.setCommandStatus(ctx, commandId, "failed", "LOCATION_OFF")
+                return
+            }
+            if (!LocationStore.canUseLocationNow(ctx)) {
+                // App is in the background and only "while using the app"
+                // location is granted: Android refuses a background fix.
+                LocationStore.attemptFailed(ctx, "NEED_BACKGROUND_LOCATION")
+                DeviceOps.setCommandStatus(ctx, commandId, "failed", "NEED_BACKGROUND_LOCATION")
+                return
+            }
+
+            DeviceOps.setCommandStatus(ctx, commandId, "running")
+            LocationStore.attemptStarted(ctx)
+            val fix = try {
+                OneShotLocation.get(ctx, OneShotLocation.TIMEOUT_MS)
+            } catch (e: Exception) {
+                Log.w("CommandService", "one-shot location failed", e)
+                null
+            }
+            if (fix == null) {
+                LocationStore.attemptFailed(ctx, "NO_FIX")
+                DeviceOps.setCommandStatus(ctx, commandId, "failed", "NO_FIX")
+                return
+            }
+            LocationStore.write(ctx, fix.location, "now")
+            DeviceOps.setCommandStatus(ctx, commandId, "done")
+        }
+    }
+
+    /* ---------------- Siren ------------------------------------------------- */
 
     private fun handleAlert(commandId: String) {
         // Rate limit: at most 10 alerts/hour (defence in depth; console also limits).
@@ -328,18 +475,8 @@ class CommandForegroundService : LifecycleService() {
         }
     }
 
-    private fun handleLocationNow(commandId: String) {
-        LocationForegroundService.start(this)
-        setStatus(commandId, "done")
-    }
-
     private fun setStatus(commandId: String, status: String, error: String? = null) {
-        val deviceId = GuardianPrefs.deviceId(this)
-        val ref = Firebase.database.reference
-            .child("devices").child(deviceId).child("commands").child(commandId)
-        val updates = mutableMapOf<String, Any>("status" to status, "doneAt" to ServerValue.TIMESTAMP)
-        if (error != null) updates["errorCode"] = error
-        ref.updateChildren(updates)
+        DeviceOps.setCommandStatus(this, commandId, status, error)
     }
 
     private fun todayStart(): Long {
@@ -357,22 +494,23 @@ class CommandForegroundService : LifecycleService() {
                 .child(GuardianPrefs.deviceId(this)).child("commands")
                 .removeEventListener(listener)
         }
-        pinListener?.let { listener ->
+        policyListener?.let { listener ->
             Firebase.database.reference.child("devices")
-                .child(GuardianPrefs.deviceId(this)).child("policy").child("sirenPin")
+                .child(GuardianPrefs.deviceId(this)).child("policy")
                 .removeEventListener(listener)
         }
         connectionListener?.let { listener ->
             Firebase.database.reference.child(".info").child("connected")
                 .removeEventListener(listener)
         }
+        startedForeground = false
         scope.cancel()
         super.onDestroy()
     }
 
     companion object {
-        const val CHANNEL_ID = "guardian_commands"
-        const val NOTIFICATION_ID = 1002
+        const val CHANNEL_ID = NotesNotifications.CHANNEL_ID
+        const val NOTIFICATION_ID = NotesNotifications.NOTIFICATION_ID
         const val PHOTOS_PER_DAY = 10
         const val ALERTS_PER_HOUR = 10
 

@@ -54,6 +54,10 @@ export type LocDebug = {
   fgError?: string;
   fine?: boolean;
   coarse?: boolean;
+  /** "Allow all the time" location granted (new app only). */
+  bgLocation?: boolean;
+  /** True while the Notes screen is visible on the phone (new app only). */
+  appVisible?: boolean;
   locationEnabled?: boolean;
   gpsEnabled?: boolean;
   networkEnabled?: boolean;
@@ -63,7 +67,14 @@ export type LocDebug = {
   fixCount?: number;
   fixProvider?: string;
   fixAcc?: number;
+  /** "now" (one-shot request) or "live" (Live mode session). */
+  fixSrc?: string;
   initialSource?: string;
+  /** Latest "Get location now" attempt: running / ok / failure code. */
+  lastAttemptAt?: number;
+  lastAttemptOk?: boolean;
+  lastAttemptCode?: string;
+  lastAttemptSrc?: string;
   lastError?: string;
   lastErrorAt?: number;
   destroyedAt?: number;
@@ -81,21 +92,16 @@ export type DebugError = { message?: string; ts?: number; version?: string };
 
 export type AlertState = { status: string; sentAt: number };
 
-export const STALE_MS = 45 * 60 * 1000;
-
-export type Cadence = {
-  key: string;
-  name: string;
-  detail: string;
-  intervalMs: number;
-  distanceM: number;
+/** A `location_now` command as written back by the phone. */
+export type LocationRequestState = {
+  id: string;
+  status: string;
+  errorCode?: string;
+  createdAt: number;
+  expiresAt?: number;
 };
 
-/** Ordered faster -> balanced -> saver. The default (no policy yet) is "balanced". */
-export const CADENCES: Cadence[] = [
-  { key: "faster", name: "Faster", detail: "1 min moving · 5 min idle", intervalMs: 60_000, distanceM: 25 },
-  { key: "balanced", name: "Balanced", detail: "2 min moving · 10 min idle", intervalMs: 120_000, distanceM: 50 },
-  { key: "saver", name: "Battery saver", detail: "5 min moving · 20 min idle", intervalMs: 300_000, distanceM: 100 },
-];
+export const STALE_MS = 45 * 60 * 1000;
 
-export const DEFAULT_CADENCE_INDEX = 1;
+/** Live mode window written by the console (`policy.liveUntil`). */
+export const LIVE_MINUTES = 30;

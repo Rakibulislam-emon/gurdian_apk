@@ -13,7 +13,7 @@ import {
   writeDeviceParam,
 } from "@/lib/devices";
 import {
-  CADENCES,
+  LIVE_MINUTES,
   type AlertState,
   type Current,
   type DebugError,
@@ -21,6 +21,7 @@ import {
   type DeviceSummary,
   type ListenerState,
   type LocDebug,
+  type LocationRequestState,
   type Meta,
   type PcAlarm,
   type PhoneAlert,
@@ -67,6 +68,8 @@ export function useDashboard() {
   const [showTrail, setShowTrail] = useState(true);
   const [alertState, setAlertState] = useState<AlertState | null>(null);
   const [alertBusy, setAlertBusy] = useState(false);
+  const [locRequest, setLocRequest] = useState<LocationRequestState | null>(null);
+  const [locSending, setLocSending] = useState(false);
   const [sharingFlag, setSharingFlag] = useState<boolean | null>(null);
   const [locDebug, setLocDebug] = useState<LocDebug | null>(null);
   const [debugError, setDebugError] = useState<DebugError | null>(null);
@@ -211,6 +214,8 @@ export function useDashboard() {
     setDebugError(null);
     setAlertState(null);
     setAlertBusy(false);
+    setLocRequest(null);
+    setLocSending(false);
     setBoundDevice(selected);
     if (!selected) return;
     const base = `devices/${selected}`;
@@ -237,15 +242,34 @@ export function useDashboard() {
         setDebugError((s.val() ?? null) as DebugError | null)
       ),
       onValue(ref(db, `${base}/commands`), (s) => {
-        const list = Object.values(
-          (s.val() ?? {}) as Record<string, { type?: string; status?: string; createdAt?: number }>
-        );
-        const alerts = list
-          .filter((c) => c.type === "alert")
-          .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-        const latest = alerts[0];
+        type Cmd = {
+          type?: string;
+          status?: string;
+          errorCode?: string;
+          createdAt?: number;
+          expiresAt?: number;
+        };
+        const list = Object.entries((s.val() ?? {}) as Record<string, Cmd>).map(([id, c]) => ({
+          id,
+          ...c,
+        }));
+        const byNewest = (a: { createdAt?: number }, b: { createdAt?: number }) =>
+          (b.createdAt ?? 0) - (a.createdAt ?? 0);
+        const latest = list.filter((c) => c.type === "alert").sort(byNewest)[0];
         setAlertState(
           latest ? { status: latest.status ?? "pending", sentAt: latest.createdAt ?? 0 } : null
+        );
+        const latestLoc = list.filter((c) => c.type === "location_now").sort(byNewest)[0];
+        setLocRequest(
+          latestLoc
+            ? {
+                id: latestLoc.id,
+                status: latestLoc.status ?? "pending",
+                errorCode: latestLoc.errorCode,
+                createdAt: latestLoc.createdAt ?? 0,
+                expiresAt: latestLoc.expiresAt,
+              }
+            : null
         );
       }),
     ];
@@ -616,28 +640,64 @@ export function useDashboard() {
     }
   }
 
-  async function saveCadence(index: number, deviceId: string) {
-    const choice = CADENCES[index];
-    if (!choice) return;
+  /**
+   * One fresh fix: the phone takes a single location point and stops. Nothing
+   * is left tracking after it finishes — the command status is the feedback.
+   */
+  async function requestLocationNow(deviceId: string) {
+    if (locSending) return;
+    if (!(presence.online || listener.online)) {
+      showNotice("Phone is offline — cannot ask for a location fix.", "err");
+      return;
+    }
+    if (sharingFlag === false || presence.sharing === false || presence.mode === "off") {
+      showNotice("Location sharing is switched off on the phone.", "err");
+      return;
+    }
+    const active =
+      locRequest &&
+      (locRequest.status === "pending" || locRequest.status === "running") &&
+      (!locRequest.expiresAt || locRequest.expiresAt > Date.now());
+    if (active) {
+      showNotice("A location request is already waiting for the phone.", "err");
+      return;
+    }
+    setLocSending(true);
     try {
-      await update(ref(db, `devices/${deviceId}/policy`), {
-        intervalMs: choice.intervalMs,
-        distanceM: choice.distanceM,
-        updatedAt: Date.now(),
+      const cmd = crypto.randomUUID();
+      const t = Date.now();
+      await update(ref(db, `devices/${deviceId}/commands/${cmd}`), {
+        type: "location_now",
+        payload: {},
+        status: "pending",
+        createdAt: t,
+        expiresAt: t + 90_000,
       });
-      showNotice("Cadence updated.", "ok");
+      void nudge(deviceId, "location_now", cmd);
+      showNotice("Location request sent — the phone takes one fresh fix, then stops.", "ok");
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Could not update cadence.", "err");
+      showNotice(err instanceof Error ? err.message : "Could not request a location fix.", "err");
+    } finally {
+      setLocSending(false);
     }
   }
 
   async function toggleLive(deviceId: string, on: boolean) {
+    if (on && !(presence.online || listener.online)) {
+      showNotice("Phone is offline — live mode needs the phone online.", "err");
+      return;
+    }
     try {
       await update(ref(db, `devices/${deviceId}/policy`), {
-        liveUntil: on ? Date.now() + 30 * 60 * 1000 : 0,
+        liveUntil: on ? Date.now() + LIVE_MINUTES * 60 * 1000 : 0,
         updatedAt: Date.now(),
       });
-      showNotice(on ? "Live mode on for 30 minutes." : "Live mode off.", "ok");
+      showNotice(
+        on
+          ? `Live mode on for ${LIVE_MINUTES} minutes. The phone's location indicator stays on until it ends.`
+          : "Live mode off — the phone stops location updates now.",
+        "ok"
+      );
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "Could not change live mode.", "err");
     }
@@ -669,6 +729,7 @@ export function useDashboard() {
   const viewLocDebug = bound ? locDebug : null;
   const viewDebugError = bound ? debugError : null;
   const viewAlertState = bound ? alertState : null;
+  const viewLocRequest = bound ? locRequest : null;
   const viewPinInput = bound ? pinInput : "";
 
   return {
@@ -691,6 +752,8 @@ export function useDashboard() {
     locDebug: viewLocDebug,
     debugError: viewDebugError,
     alertState: viewAlertState,
+    locRequest: viewLocRequest,
+    locSending: bound ? locSending : false,
     soundReady,
     now,
     showTrail,
@@ -722,8 +785,8 @@ export function useDashboard() {
     onSavePin: () => {
       if (selected) void savePin(selected);
     },
-    onSaveCadence: (index: number) => {
-      if (selected) void saveCadence(index, selected);
+    onGetLocation: () => {
+      if (selected) void requestLocationNow(selected);
     },
     onToggleLive: (on: boolean) => {
       if (selected) void toggleLive(selected, on);

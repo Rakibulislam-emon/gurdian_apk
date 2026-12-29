@@ -30,11 +30,11 @@ import { deviceDisplayName } from "@/lib/devices";
 import { ago, formatCoord, shortAgo } from "@/lib/format";
 import { DeviceSwitcher, type DeviceTab } from "./DeviceSwitcher";
 import {
-  CADENCES,
-  DEFAULT_CADENCE_INDEX,
+  LIVE_MINUTES,
   STALE_MS,
   type AlertState,
   type LocDebug,
+  type LocationRequestState,
   type Meta,
 } from "./types";
 import type { DashboardModel } from "./useDashboard";
@@ -147,6 +147,60 @@ function networkLabel(net?: string) {
   if (net.toLowerCase() === "wifi") return "Wi-Fi";
   if (net.toLowerCase() === "cell" || net.toLowerCase() === "mobile") return "Mobile";
   return net;
+}
+
+/** Plain-language explanation for a failed `location_now` command. */
+function locationErrorText(code?: string): string {
+  switch (code) {
+    case "NEED_BACKGROUND_LOCATION":
+      return "the phone refused because Notes was in the background. On the phone: Settings → Apps → Notes → Permissions → Location → Allow all the time. Or open Notes on the phone and try again.";
+    case "NO_PERMISSION":
+      return "location permission is not granted on the phone. Open Notes → tap the title ×4 → Enable sharing.";
+    case "LOCATION_OFF":
+      return "the phone's own Location (GPS) switch is off. Turn it on in the phone's quick settings.";
+    case "NO_FIX":
+      return "no GPS fix arrived within about 40 seconds. Try again near a window, or check that phone Location is on.";
+    case "SHARING_OFF":
+      return "location sharing is switched off on the phone. Open Notes → tap the title ×4 → Enable sharing.";
+    default:
+      return code
+        ? `the phone reported “${code}”.`
+        : "the phone could not take a location fix.";
+  }
+}
+
+function LocateButton({
+  onGetLocation,
+  locSending,
+  requestActive,
+  disabled,
+  disabledReason,
+}: {
+  onGetLocation: () => void;
+  locSending: boolean;
+  requestActive: boolean;
+  disabled: boolean;
+  disabledReason?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onGetLocation}
+      disabled={disabled || requestActive || locSending}
+      title={requestActive ? "Waiting for the phone" : disabled ? disabledReason : undefined}
+      className="btn-signal min-h-[44px] px-4 py-2.5 text-sm"
+    >
+      {requestActive && !locSending ? (
+        <span
+          aria-hidden="true"
+          className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+        />
+      ) : (
+        <IconCrosshair className="h-4 w-4" />
+      )}
+      {locSending ? "Sending…" : requestActive ? "Locating…" : "Get location now"}
+    </button>
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -285,10 +339,14 @@ function Masthead({
   name,
   label,
   onRename,
+  onAddPhone,
   presence,
   listener,
   phoneOnline,
   sharingOn,
+  liveActive,
+  liveMinutesLeft,
+  legacyAlwaysOn,
   current,
   stale,
   now,
@@ -298,10 +356,15 @@ function Masthead({
   name: string;
   label: string | null;
   onRename: (label: string) => void;
+  onAddPhone: () => void;
   presence: DashboardModel["presence"];
   listener: DashboardModel["listener"];
   phoneOnline: boolean;
   sharingOn: boolean;
+  liveActive: boolean;
+  liveMinutesLeft: number;
+  /** App 1.3.x or older: still runs an always-on location service. */
+  legacyAlwaysOn: boolean;
   current: DashboardModel["current"];
   stale: boolean;
   now: number;
@@ -337,14 +400,31 @@ function Masthead({
   return (
     <section aria-label="Device status" className="panel overflow-hidden">
       <div className="px-5 pb-5 pt-5 sm:px-6 sm:pb-6 sm:pt-6 lg:px-7">
-        <p className="eyebrow flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className={`h-1.5 w-1.5 rounded-full ${phoneOnline ? "bg-signal animate-status-pulse" : "bg-mist-500"}`} />
-          <span>{phoneOnline ? "Phone online" : "Phone offline"}</span>
-          <span className="text-mist-600">/</span>
-          <span className={sharingOn ? "text-mist-400" : "text-warn"}>
-            {sharingOn ? "sharing location" : "location sharing off"}
-          </span>
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <p className="eyebrow flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className={`h-1.5 w-1.5 rounded-full ${phoneOnline ? "bg-signal animate-status-pulse" : "bg-mist-500"}`} />
+            <span>{phoneOnline ? "Phone online" : "Phone offline"}</span>
+            <span className="text-mist-600">/</span>
+            <span className={sharingOn && !legacyAlwaysOn ? "text-mist-400" : "text-warn"}>
+              {!sharingOn
+                ? "location sharing off"
+                : legacyAlwaysOn
+                  ? "always-on location (old app)"
+                  : liveActive
+                    ? "live location"
+                    : "location on demand"}
+            </span>
+          </p>
+          <button
+            type="button"
+            onClick={onAddPhone}
+            title="Add another phone"
+            className="-my-1 inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-line px-3.5 text-[13px] font-medium text-mist-300 transition-colors hover:border-signal-line hover:bg-signal-soft hover:text-signal"
+          >
+            <IconPlus className="h-4 w-4" />
+            Add phone
+          </button>
+        </div>
         {editing ? (
           <form
             onSubmit={(e) => {
@@ -428,9 +508,21 @@ function Masthead({
         <Vital
           icon={<IconMapPin />}
           label="Location"
-          value={sharingOn ? "Sharing" : "Stopped"}
-          sub={sharingOn ? `phone · ${presence.mode ?? "idle"}` : "disconnected on phone"}
-          tone={sharingOn ? "signal" : "warn"}
+          value={
+            !sharingOn ? "Stopped" : liveActive ? "Live" : legacyAlwaysOn ? "Always on" : "On demand"
+          }
+          sub={
+            !sharingOn
+              ? "disconnected on phone"
+              : liveActive
+                ? `live session · ends in ${liveMinutesLeft} min`
+                : legacyAlwaysOn
+                  ? `old app · tracks continuously`
+                  : current
+                    ? `idle · last fix ${shortAgo(fixAt, now)}`
+                    : "idle · no fix yet"
+          }
+          tone={!sharingOn ? "warn" : liveActive ? "signal" : legacyAlwaysOn ? "warn" : "neutral"}
         />
         <Vital
           icon={<IconBattery />}
@@ -496,6 +588,12 @@ function LocationPanel({
   stale,
   now,
   locProblem,
+  liveActive,
+  legacyAlwaysOn,
+  phoneOnline,
+  locRequest,
+  locSending,
+  onGetLocation,
 }: {
   sharingOn: boolean;
   current: DashboardModel["current"];
@@ -505,15 +603,60 @@ function LocationPanel({
   stale: boolean;
   now: number;
   locProblem: string | null;
+  liveActive: boolean;
+  legacyAlwaysOn: boolean;
+  phoneOnline: boolean;
+  locRequest: LocationRequestState | null;
+  locSending: boolean;
+  onGetLocation: () => void;
 }) {
+  const fixAt = current?.at ?? current?.ts;
+  const requestRunning = locRequest?.status === "pending" || locRequest?.status === "running";
+  const requestExpired = Boolean(locRequest?.expiresAt && locRequest.expiresAt <= now);
+  const requestActive = requestRunning && !requestExpired && !legacyAlwaysOn;
+  const requestFailed = locRequest?.status === "failed" && !legacyAlwaysOn;
+  const canAsk = sharingOn && phoneOnline && !requestActive && !locSending && !legacyAlwaysOn;
+  const disabledReason = !phoneOnline
+    ? "Phone is offline"
+    : !sharingOn
+      ? "Sharing is off"
+      : legacyAlwaysOn
+        ? "This phone runs app 1.3.x, which has no on-demand location. Install 1.4.0 on the phone to use it."
+        : undefined;
+
   const statusChip = !sharingOn ? (
     <Chip tone="warn">Disconnected</Chip>
-  ) : current ? (
-    <Chip tone={stale ? "warn" : "signal"} pulse={!stale}>
-      {stale ? "Stale" : "Live"} · fix {ago(current.at ?? current.ts, now)}
-    </Chip>
   ) : (
-    <Chip tone="warn">Waiting for fix</Chip>
+    <Chip
+      tone={!current ? "neutral" : legacyAlwaysOn ? "warn" : liveActive ? (stale ? "warn" : "signal") : "neutral"}
+      pulse={liveActive || legacyAlwaysOn}
+    >
+      {legacyAlwaysOn ? "Always on" : liveActive ? "Live" : "On demand"} ·{" "}
+      {current ? `fix ${ago(fixAt, now)}` : "no fix yet"}
+    </Chip>
+  );
+
+  const locate = (
+    <LocateButton
+      onGetLocation={onGetLocation}
+      locSending={locSending}
+      requestActive={requestActive}
+      disabled={!canAsk}
+      disabledReason={disabledReason}
+    />
+  );
+
+  const failureBanner = requestFailed && locRequest && (
+    <div className="flex items-start gap-2.5 border-b border-danger-line bg-danger-soft px-5 py-3 text-sm text-danger sm:px-6">
+      <IconAlert className="mt-0.5 h-4 w-4 shrink-0" />
+      <p className="min-w-0 leading-relaxed">
+        <span className="font-medium">Location request failed:</span>{" "}
+        {locationErrorText(locRequest.errorCode)}
+        <span className="ml-1.5 whitespace-nowrap font-mono text-[11px] text-mist-400">
+          · {ago(locRequest.createdAt, now)}
+        </span>
+      </p>
+    </div>
   );
 
   return (
@@ -555,27 +698,58 @@ function LocationPanel({
           </div>
         </div>
       ) : !current ? (
-        <div className="relative grid min-h-[300px] place-items-center overflow-hidden px-5 py-12 sm:min-h-[380px] lg:min-h-[440px] xl:min-h-[480px]">
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute left-1/2 top-1/2 h-[300px] w-[300px] -translate-x-1/2 -translate-y-1/2 sm:h-[420px] sm:w-[420px]"
-          >
-            <div className="absolute inset-0 rounded-full border border-line" />
-            <div className="absolute inset-[15%] rounded-full border border-line" />
-            <div className="absolute inset-[31%] rounded-full border border-line" />
-            <div className="absolute inset-0 animate-radar-sweep rounded-full bg-[conic-gradient(from_0deg,transparent_0deg,rgba(95,227,161,0.22)_64deg,transparent_104deg)]" />
-            <div className="absolute left-1/2 top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-signal shadow-[0_0_20px_rgba(95,227,161,0.9)]" />
+        <>
+          {failureBanner}
+          <div className="relative grid min-h-[300px] place-items-center overflow-hidden px-5 py-12 sm:min-h-[380px] lg:min-h-[440px] xl:min-h-[480px]">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1/2 top-1/2 h-[300px] w-[300px] -translate-x-1/2 -translate-y-1/2 sm:h-[420px] sm:w-[420px]"
+            >
+              <div className="absolute inset-0 rounded-full border border-line" />
+              <div className="absolute inset-[15%] rounded-full border border-line" />
+              <div className="absolute inset-[31%] rounded-full border border-line" />
+              {liveActive && (
+                <div className="absolute inset-0 animate-radar-sweep rounded-full bg-[conic-gradient(from_0deg,transparent_0deg,rgba(95,227,161,0.22)_64deg,transparent_104deg)]" />
+              )}
+            </div>
+            <div className="relative max-w-md px-2 text-center">
+              <p className={`eyebrow ${legacyAlwaysOn ? "text-warn" : "text-signal"}`}>
+                {legacyAlwaysOn
+                  ? "Old app · always-on service"
+                  : liveActive
+                    ? "Live mode · update every 20 s"
+                    : requestActive
+                      ? "Taking one fix"
+                      : "On demand"}
+              </p>
+              <h3 className="mt-2 font-display text-3xl text-mist-50">No location fix yet</h3>
+              <p className="mt-2.5 text-sm leading-relaxed text-mist-400">
+                {legacyAlwaysOn
+                  ? "This phone still runs app 1.3.x, which sends fixes on its own schedule and keeps the phone's location indicator on. Install 1.4.0 on the phone to switch to on-demand location."
+                  : liveActive
+                    ? "Live mode is on. The phone sends a fresh fix every 20 seconds — the first point appears on the map as soon as it arrives."
+                    : "Location is on demand: nothing runs while idle. Ask the phone for one fresh fix — it stops right after sending it, and the phone's location indicator only appears for that moment."}
+              </p>
+              <div className="mt-5 flex flex-col items-center gap-2">
+                {!liveActive && locate}
+                <p className="text-xs leading-relaxed text-mist-500">
+                  {legacyAlwaysOn
+                    ? "On-demand needs app 1.4.0 or newer on the phone."
+                    : liveActive
+                      ? "Waiting for the first live fix…"
+                      : !phoneOnline
+                        ? "Phone offline — open Notes on the phone to bring it online."
+                        : requestActive
+                          ? "Waiting for the phone to answer (up to 40 s)…"
+                          : "One fresh fix · no continuous tracking"}
+                </p>
+              </div>
+            </div>
           </div>
-          <div className="relative max-w-sm text-center">
-            <p className="eyebrow text-signal">Listening</p>
-            <h3 className="mt-2 font-display text-3xl text-mist-50">Waiting for the first fix</h3>
-            <p className="mt-2.5 text-sm leading-relaxed text-mist-400">
-              Sharing is on. This panel fills in the moment the phone sends a location point.
-            </p>
-          </div>
-        </div>
+        </>
       ) : (
         <>
+          {failureBanner}
           {locProblem && (
             <div className="flex items-start gap-2.5 border-b border-warn-line bg-warn-soft px-5 py-3 text-sm text-warn sm:px-6">
               <IconAlert className="mt-0.5 h-4 w-4 shrink-0" />
@@ -609,39 +783,53 @@ function LocationPanel({
             </div>
           </div>
 
-          <div className="flex flex-col gap-3 border-t border-line px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-xs text-mist-300">
-              <span className="whitespace-nowrap text-mist-100">
-                {formatCoord(current.lat, "lat")}
-                <span className="mx-1.5 text-mist-600">/</span>
-                {formatCoord(current.lng, "lng")}
-              </span>
-              <a
-                href={`https://www.google.com/maps/search/?api=1&query=${current.lat},${current.lng}`}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="inline-flex min-h-[32px] items-center gap-1 rounded-md text-signal underline-offset-4 transition-colors hover:underline"
-              >
-                Open in Maps
-                <IconExternal className="h-3.5 w-3.5" />
-              </a>
-            </div>
+          <div className="border-t border-line px-4 py-3 sm:px-5">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-xs text-mist-300">
+                <span className="whitespace-nowrap text-mist-100">
+                  {formatCoord(current.lat, "lat")}
+                  <span className="mx-1.5 text-mist-600">/</span>
+                  {formatCoord(current.lng, "lng")}
+                </span>
+                <a
+                  href={`https://www.google.com/maps/search/?api=1&query=${current.lat},${current.lng}`}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-md text-signal underline-offset-4 transition-colors hover:underline"
+                >
+                  Open in Maps
+                  <IconExternal className="h-3.5 w-3.5" />
+                </a>
+              </div>
 
-            <label className="inline-flex min-h-[36px] cursor-pointer select-none items-center gap-2.5 self-start text-xs text-mist-300 sm:self-auto">
-              <input
-                type="checkbox"
-                checked={showTrail}
-                onChange={(e) => onShowTrailChange(e.target.checked)}
-                className="peer sr-only"
-              />
-              <span
-                aria-hidden="true"
-                className="relative h-5 w-9 shrink-0 rounded-full border border-line-strong bg-ink-800 transition-colors after:absolute after:left-[3px] after:top-1/2 after:h-3.5 after:w-3.5 after:-translate-y-1/2 after:rounded-full after:bg-mist-400 after:transition-transform peer-checked:border-signal-line peer-checked:bg-signal-soft peer-checked:after:translate-x-4 peer-checked:after:bg-signal peer-focus-visible:ring-2 peer-focus-visible:ring-signal peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-ink-900"
-              />
-              <span>
-                Show 7-day trail <span className="font-mono text-mist-500">({trail.length})</span>
-              </span>
-            </label>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5">
+                {locate}
+                <label className="inline-flex min-h-[36px] cursor-pointer select-none items-center gap-2.5 text-xs text-mist-300">
+                  <input
+                    type="checkbox"
+                    checked={showTrail}
+                    onChange={(e) => onShowTrailChange(e.target.checked)}
+                    className="peer sr-only"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="relative h-5 w-9 shrink-0 rounded-full border border-line-strong bg-ink-800 transition-colors after:absolute after:left-[3px] after:top-1/2 after:h-3.5 after:w-3.5 after:-translate-y-1/2 after:rounded-full after:bg-mist-400 after:transition-transform peer-checked:border-signal-line peer-checked:bg-signal-soft peer-checked:after:translate-x-4 peer-checked:after:bg-signal peer-focus-visible:ring-2 peer-focus-visible:ring-signal peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-ink-900"
+                  />
+                  <span>
+                    Show 7-day trail <span className="font-mono text-mist-500">({trail.length})</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+            <p className="mt-2.5 text-[11px] leading-relaxed text-mist-500">
+              {legacyAlwaysOn
+                ? "Old app: the phone sends fixes continuously and keeps its location indicator on. Install 1.4.0 on the phone to switch to on-demand location."
+                : requestActive
+                  ? "Asking the phone for one fresh fix — it stops right after sending it."
+                  : liveActive
+                    ? "Live mode is on: a fresh fix every 20 s while the window lasts; the phone shows its location indicator until it ends."
+                    : "On demand: nothing tracks while idle. The last fix stays until you ask for a new one."}
+            </p>
           </div>
         </>
       )}
@@ -650,103 +838,120 @@ function LocationPanel({
 }
 
 /* ------------------------------------------------------------------ */
-/* 02 Tracking cadence                                                 */
+/* 02 Location mode (on demand + timed Live mode)                      */
 /* ------------------------------------------------------------------ */
 
-function CadencePanel({
-  cadenceIndex,
+function OnDemandPanel({
   liveActive,
   liveMinutesLeft,
-  onSaveCadence,
+  legacyAlwaysOn,
+  phoneOnline,
+  bgLocation,
   onToggleLive,
 }: {
-  cadenceIndex: number;
   liveActive: boolean;
   liveMinutesLeft: number;
-  onSaveCadence: (index: number) => void;
+  legacyAlwaysOn: boolean;
+  phoneOnline: boolean;
+  bgLocation: boolean | null;
   onToggleLive: (on: boolean) => void;
 }) {
+  const idleSteps = !liveActive && !legacyAlwaysOn;
   return (
     <Panel>
       <PanelHead
         index="02"
-        title="Tracking cadence"
+        title="Location mode"
         aside={
           liveActive ? (
             <Chip tone="warn" pulse>
               Live · ends in {liveMinutesLeft} min
             </Chip>
-          ) : undefined
+          ) : legacyAlwaysOn ? (
+            <Chip tone="warn">Always on · old app</Chip>
+          ) : (
+            <Chip tone="neutral">On demand · idle</Chip>
+          )
         }
       />
-      <div className="flex flex-col gap-5 p-5 sm:p-6 xl:flex-row xl:items-stretch xl:gap-6">
-        <fieldset className="min-w-0 flex-1">
-          <legend className="sr-only">Tracking cadence</legend>
-          <div className="grid gap-2 sm:grid-cols-3">
-            {CADENCES.map((c, i) => {
-              const active = i === cadenceIndex;
-              return (
-                <label
-                  key={c.key}
-                  className={`relative flex min-h-[68px] cursor-pointer flex-col justify-center rounded-xl border px-3.5 py-3 transition-colors ${
-                    active
-                      ? "border-signal-line bg-signal-soft"
-                      : "border-line bg-ink-950 hover:border-line-strong hover:bg-ink-850"
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="cadence"
-                    className="peer sr-only"
-                    checked={active}
-                    onChange={() => {
-                      if (!active) onSaveCadence(i);
-                    }}
-                  />
-                  <span className="flex items-center justify-between gap-2">
-                    <span className={`text-sm font-semibold ${active ? "text-signal" : "text-mist-100"}`}>
-                      {c.name}
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
-                        active ? "border-signal bg-signal text-ink-950" : "border-line-strong"
-                      }`}
-                    >
-                      {active && <IconCheck className="h-2.5 w-2.5" strokeWidth={3} />}
-                    </span>
-                  </span>
-                  <span className="mt-1 font-mono text-[11px] leading-relaxed text-mist-400">
-                    {c.detail}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 rounded-xl peer-focus-visible:ring-2 peer-focus-visible:ring-signal peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-ink-900"
-                  />
-                </label>
-              );
-            })}
-          </div>
-          <p className="mt-3 text-xs leading-relaxed text-mist-500">
-            Set by the console; the phone applies it on the next policy update.
+      {legacyAlwaysOn && (
+        <div className="flex items-start gap-2.5 border-b border-warn-line bg-warn-soft px-5 py-3 text-sm text-warn sm:px-6">
+          <IconAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <p className="min-w-0 leading-relaxed">
+            This phone still runs app 1.3.x, which keeps location running continuously. Install
+            1.4.0 on the phone to switch to on-demand location — nothing else here changes.
           </p>
-        </fieldset>
+        </div>
+      )}
+      <div className="grid gap-5 p-5 sm:p-6 lg:grid-cols-2 lg:gap-6">
+        <div className="min-w-0">
+          <p className="eyebrow">How location runs</p>
+          <h3 className="mt-2 font-display text-2xl leading-tight text-mist-50 sm:text-[28px]">
+            {liveActive
+              ? "Live updates are on"
+              : legacyAlwaysOn
+                ? "Continuous tracking (old app)"
+                : "Nothing is tracking while idle"}
+          </h3>
+          <p className="mt-2.5 text-sm leading-relaxed text-mist-300">
+            {liveActive
+              ? "The phone sends a fresh fix every 20 seconds for the rest of the window. Its location indicator stays on until the window ends, you stop it, or sharing is turned off on the phone."
+              : legacyAlwaysOn
+                ? "With app 1.3.x the phone sends fixes on a fixed schedule and the location indicator stays on while sharing is enabled. App 1.4.0 changes this to on demand."
+                : "There is no location service and no GPS request running while idle. “Get location now” takes one fresh fix and stops; the phone shows its location indicator only for that moment."}
+          </p>
+          <ul className="mt-4 grid gap-2 font-mono text-[11px] uppercase tracking-[0.12em]">
+            <li className="flex items-center gap-2">
+              <span className={idleSteps ? "text-signal" : "text-mist-600"}>01</span>
+              <span className={idleSteps ? "text-mist-200" : "text-mist-500"}>Idle · no location</span>
+            </li>
+            <li className="flex items-center gap-2">
+              <span className={idleSteps ? "text-signal" : "text-mist-600"}>02</span>
+              <span className={idleSteps ? "text-mist-200" : "text-mist-500"}>
+                One-shot · only when asked
+              </span>
+            </li>
+            <li className="flex items-center gap-2">
+              <span className={liveActive ? "text-warn" : "text-mist-600"}>03</span>
+              <span className={liveActive ? "text-warn" : "text-mist-500"}>
+                Live · timed, visible
+              </span>
+            </li>
+          </ul>
+        </div>
 
-        <div className="flex shrink-0 flex-col justify-center gap-2 border-t border-line pt-4 xl:w-52 xl:border-l xl:border-t-0 xl:pl-6 xl:pt-0">
-          <p className="eyebrow">Live updates</p>
+        <div className="flex min-w-0 flex-col justify-center gap-2.5 rounded-xl border border-line bg-ink-950 p-4 sm:p-5">
+          <p className="eyebrow flex items-center gap-1.5">
+            <IconCrosshair className="h-3.5 w-3.5" />
+            Live mode
+          </p>
           <button
             type="button"
             onClick={() => onToggleLive(!liveActive)}
+            disabled={!liveActive && !phoneOnline}
+            title={!liveActive && !phoneOnline ? "Phone is offline" : undefined}
             className={`${liveActive ? "btn-warn" : "btn-ghost"} w-full`}
           >
             <IconCrosshair className="h-4 w-4" />
-            {liveActive ? "Live mode ON · stop" : "Live mode 30 min"}
+            {liveActive ? "Stop live mode now" : `Start live mode · ${LIVE_MINUTES} min`}
           </button>
           <p className="text-xs leading-relaxed text-mist-500">
             {liveActive
-              ? `Ends in ${liveMinutesLeft} min — stop to end it now.`
-              : "Temporarily speeds up reporting for 30 minutes."}
+              ? `Ends in ${liveMinutesLeft} min — it stops by itself, or stop it now.`
+              : `Temporarily turns on continuous location updates for ${LIVE_MINUTES} minutes. The phone's location indicator stays on until the window ends.`}
           </p>
+          {!liveActive && !phoneOnline && (
+            <p className="text-xs leading-relaxed text-mist-500">
+              Phone offline — open Notes on the phone to bring it online.
+            </p>
+          )}
+          {bgLocation === false && (
+            <p className="flex items-start gap-2 rounded-lg border border-warn-line bg-warn-soft px-2.5 py-2 text-[11px] leading-relaxed text-warn">
+              <IconAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              This phone only allows location while Notes is open. Open Notes on the phone to start
+              live mode, or set Location to “Allow all the time” for background use.
+            </p>
+          )}
         </div>
       </div>
     </Panel>
@@ -1029,24 +1234,61 @@ function DiagItem({
   );
 }
 
-function buildDiagItems(locDebug: LocDebug, now: number) {
+function buildDiagItems(
+  locDebug: LocDebug,
+  now: number,
+  mode: string | undefined,
+  liveActive: boolean
+) {
   const items: { label: string; value: string; tone?: Tone; wide?: boolean }[] = [];
+  // Older APKs (1.3.x and earlier) ran an always-on location service whose
+  // presence mode was idle / moving / live. The 1.4 app is on demand, so the
+  // only time its location service exists is a short Live mode window.
+  const legacyAlwaysOn = mode === "idle" || mode === "moving";
 
-  const serviceValue = locDebug.alive
-    ? "Running"
-    : locDebug.destroyedAt
-      ? `${locDebug.normalStop === false ? "Killed by phone" : "Stopped"} ${ago(locDebug.destroyedAt, now)}`
-      : "Not started";
   items.push({
-    label: "Service",
-    value: serviceValue,
-    tone: locDebug.alive ? "signal" : locDebug.destroyedAt && locDebug.normalStop === false ? "danger" : locDebug.destroyedAt ? "warn" : "neutral",
+    label: "Location service",
+    value: locDebug.alive
+      ? legacyAlwaysOn
+        ? "Always-on service (old app)"
+        : "Live session running"
+      : liveActive
+        ? locDebug.destroyedAt
+          ? `Not running — stopped ${ago(locDebug.destroyedAt, now)}`
+          : "Not started yet"
+        : locDebug.destroyedAt
+          ? `Idle — stopped ${ago(locDebug.destroyedAt, now)}`
+          : "Idle — not running",
+    tone: locDebug.alive ? (legacyAlwaysOn ? "warn" : "signal") : liveActive ? "warn" : "neutral",
   });
 
   items.push({
-    label: "Foreground start",
-    value: locDebug.fgOk === false ? locDebug.fgError || "Refused" : locDebug.fgOk ? "OK" : "Not yet",
-    tone: locDebug.fgOk === false ? "danger" : locDebug.fgOk ? "signal" : "neutral",
+    label: "Background location",
+    value:
+      locDebug.bgLocation === undefined
+        ? "Not reported (app older than 1.4)"
+        : locDebug.bgLocation
+          ? "Allow all the time"
+          : "While app open only",
+    tone: locDebug.bgLocation === undefined ? "neutral" : locDebug.bgLocation ? "signal" : "warn",
+  });
+
+  items.push({
+    label: "Last request",
+    value: !locDebug.lastAttemptAt
+      ? "None yet"
+      : locDebug.lastAttemptOk
+        ? `Done ${ago(locDebug.lastAttemptAt, now)} · ${locDebug.lastAttemptSrc ?? locDebug.fixSrc ?? "fix"}`
+        : locDebug.lastAttemptCode === "running"
+          ? `Running · started ${ago(locDebug.lastAttemptAt, now)}`
+          : `${locDebug.lastAttemptCode ?? "Failed"} · ${ago(locDebug.lastAttemptAt, now)}`,
+    tone: !locDebug.lastAttemptAt
+      ? "neutral"
+      : locDebug.lastAttemptOk
+        ? "signal"
+        : locDebug.lastAttemptCode === "running"
+          ? "warn"
+          : "danger",
   });
 
   items.push({
@@ -1083,32 +1325,38 @@ function buildDiagItems(locDebug: LocDebug, now: number) {
           : "signal",
   });
 
-  items.push({
-    label: "Request",
-    value: locDebug.requestOk
-      ? `Sent ${ago(locDebug.requestAt, now)} (${locDebug.mode ?? "—"}, ${Math.round((locDebug.intervalMs ?? 0) / 1000)}s)`
-      : locDebug.requestError || "Not sent yet",
-    tone: locDebug.requestOk ? "neutral" : locDebug.requestError ? "danger" : "warn",
-  });
+  if (locDebug.requestError) {
+    items.push({ label: "Request error", value: locDebug.requestError, tone: "danger", wide: true });
+  } else if (locDebug.requestOk) {
+    items.push({
+      label: "Request",
+      value: `Sent ${ago(locDebug.requestAt, now)} (${locDebug.mode ?? (legacyAlwaysOn ? mode : "live")}, ${Math.round((locDebug.intervalMs ?? 0) / 1000)}s)`,
+      tone: "neutral",
+    });
+  } else if (!locDebug.alive || legacyAlwaysOn) {
+    items.push({
+      label: "Request",
+      value: legacyAlwaysOn ? "Not sent yet" : "None — idle",
+      tone: legacyAlwaysOn ? "warn" : "neutral",
+    });
+  }
 
   items.push({
     label: "Fixes received",
     value: locDebug.fixCount
-      ? `${locDebug.fixCount} — last ${ago(locDebug.fixAt, now)} (${locDebug.fixProvider ?? "?"} ±${Math.round(locDebug.fixAcc ?? 0)} m)`
+      ? `${locDebug.fixCount} — last ${ago(locDebug.fixAt, now)} (${locDebug.fixProvider ?? "?"} ±${Math.round(locDebug.fixAcc ?? 0)} m${locDebug.fixSrc ? ` · ${locDebug.fixSrc}` : ""})`
       : "None yet",
     tone: locDebug.fixCount ? "signal" : "warn",
   });
 
-  items.push({
-    label: "Provider availability",
-    value:
-      locDebug.available === false
-        ? "Unavailable"
-        : locDebug.available
-          ? "Available"
-          : "Not reported",
-    tone: locDebug.available === false ? "danger" : locDebug.available ? "signal" : "neutral",
-  });
+  if (locDebug.fgError) {
+    items.push({
+      label: "Foreground start",
+      value: locDebug.fgError,
+      tone: "danger",
+      wide: true,
+    });
+  }
 
   items.push({
     label: "Battery optimisation",
@@ -1143,11 +1391,15 @@ function DiagnosticsPanel({
   locProblem,
   debugError,
   now,
+  mode,
+  liveActive,
 }: {
   locDebug: LocDebug | null;
   locProblem: string | null;
   debugError: DashboardModel["debugError"];
   now: number;
+  mode?: string;
+  liveActive: boolean;
 }) {
   return (
     <Panel className="mt-5">
@@ -1189,7 +1441,7 @@ function DiagnosticsPanel({
 
           {locDebug ? (
             <dl className="grid gap-x-8 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
-              {buildDiagItems(locDebug, now).map((item) => (
+              {buildDiagItems(locDebug, now, mode, liveActive).map((item) => (
                 <DiagItem key={item.label} {...item} />
               ))}
             </dl>
@@ -1381,6 +1633,8 @@ export function DashboardView({
   locDebug,
   debugError,
   alertState,
+  locRequest,
+  locSending,
   soundReady,
   now,
   showTrail,
@@ -1402,7 +1656,7 @@ export function DashboardView({
   onUnpair,
   onSendAlert,
   onSavePin,
-  onSaveCadence,
+  onGetLocation,
   onToggleLive,
   onStopPhoneAlarm,
   onEnablePcSound,
@@ -1439,7 +1693,7 @@ export function DashboardView({
 
   const locProblem = (() => {
     if (!sharingOn || !locDebug) return null;
-    if (locDebug.fgError) return `Location service could not start in the foreground: ${locDebug.fgError}`;
+    if (locDebug.fgError) return `Location service could not start on the phone: ${locDebug.fgError}`;
     if (locDebug.requestError) return `Location request error: ${locDebug.requestError}`;
     if (locDebug.locationEnabled === false)
       return "The phone's own Location (GPS) switch is OFF in system settings.";
@@ -1455,8 +1709,10 @@ export function DashboardView({
   const sirenPin = policy.sirenPin ?? "0000";
   const liveActive = (policy.liveUntil ?? 0) > now;
   const liveMinutesLeft = Math.max(0, Math.round(((policy.liveUntil ?? 0) - now) / 60000));
-  const foundCadence = CADENCES.findIndex((c) => c.intervalMs === policy.intervalMs);
-  const cadenceIndex = foundCadence >= 0 ? foundCadence : DEFAULT_CADENCE_INDEX;
+  // App 1.3.x and older only ever reported "idle" / "moving" while its
+  // always-on location service was running. App 1.4 reports "standby".
+  const legacyAlwaysOn =
+    sharingOn && !liveActive && (presence.mode === "idle" || presence.mode === "moving");
   const hasDiagnostics = Boolean(locProblem || locDebug || debugError?.message);
 
   return (
@@ -1580,10 +1836,14 @@ export function DashboardView({
               name={activeName}
               label={activeDevice.label}
               onRename={(label) => onRenameDevice(activeDevice.id, label)}
+              onAddPhone={onStartAddDevice}
               presence={presence}
               listener={listener}
               phoneOnline={phoneOnline}
               sharingOn={sharingOn}
+              liveActive={liveActive}
+              liveMinutesLeft={liveMinutesLeft}
+              legacyAlwaysOn={legacyAlwaysOn}
               current={current}
               stale={stale}
               now={now}
@@ -1600,13 +1860,20 @@ export function DashboardView({
                   stale={stale}
                   now={now}
                   locProblem={locProblem}
+                  liveActive={liveActive}
+                  legacyAlwaysOn={legacyAlwaysOn}
+                  phoneOnline={phoneOnline}
+                  locRequest={locRequest}
+                  locSending={locSending}
+                  onGetLocation={onGetLocation}
                 />
                 {sharingOn && (
-                  <CadencePanel
-                    cadenceIndex={cadenceIndex}
+                  <OnDemandPanel
                     liveActive={liveActive}
                     liveMinutesLeft={liveMinutesLeft}
-                    onSaveCadence={onSaveCadence}
+                    legacyAlwaysOn={legacyAlwaysOn}
+                    phoneOnline={phoneOnline}
+                    bgLocation={locDebug ? (locDebug.bgLocation ?? null) : null}
                     onToggleLive={onToggleLive}
                   />
                 )}
@@ -1638,6 +1905,8 @@ export function DashboardView({
                 locProblem={locProblem}
                 debugError={debugError}
                 now={now}
+                mode={presence.mode}
+                liveActive={liveActive}
               />
             )}
 

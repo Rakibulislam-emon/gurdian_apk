@@ -220,7 +220,9 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
                     repo.setSharing(true)
                     GuardianPrefs.setSharing(context, true)
                     sharing = true
-                    LocationForegroundService.start(context)
+                    // On-demand: no location service starts here. The command
+                    // listener picks up live mode / one-shot requests later.
+                    refreshKey++
                 } catch (e: Exception) {
                     fail(e.message ?: "Could not start sharing")
                 }
@@ -240,6 +242,7 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
             GuardianPrefs.setSharing(context, false)
             sharing = false
             LocationForegroundService.stop(context)
+            DeviceOps.clearLiveUntil(context)
             // Tell the console right away that location sharing is disconnected
             // (the command listener stays online for alerts, mode "off").
             runCatching { Presence.heartbeat(context, "off") }
@@ -273,16 +276,6 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
         }
     }
 
-    fun restartLocationService() {
-        try {
-            LocationForegroundService.start(context)
-            error = null
-            refreshKey++
-        } catch (e: Exception) {
-            fail("Location service: ${e.message}")
-        }
-    }
-
     fun sendPcAlarm() {
         scope.launch {
             val ok = if (paired) repo.sendPhoneAlert() else false
@@ -300,18 +293,14 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
         }
     }
 
-    // Restore services after a restart (both are killed when the app is killed).
+    // Restore the command listener after a restart. It uses the specialUse
+    // foreground type, so no camera/location access or privacy indicator while
+    // idle; location is started only for Live mode or a one-shot request.
     LaunchedEffect(paired) {
         if (paired) {
-            // Command listener is a dataSync FGS — no camera permission needed.
-            // Alerts work even if the user never grants camera access.
             // Guard every start so a service failure never crashes the UI.
             try { CommandForegroundService.start(context) }
             catch (e: Exception) { fail("Command service: ${e.message}") }
-            if (sharing && context.isGranted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-                try { LocationForegroundService.start(context) }
-                catch (e: Exception) { fail("Location service: ${e.message}") }
-            }
         }
     }
 
@@ -417,7 +406,7 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
             onSmsSetup = { requestSmsPermission.launch(Manifest.permission.RECEIVE_SMS) },
             onRequestCamera = { requestCamera() },
             onOpenLocationSettings = { openLocationSettings() },
-            onRestartLocation = { restartLocationService() },
+            onOpenAppSettings = { openAppInfo() },
             onShowGuide = { showGuide = true }
         )
     } else {
@@ -498,7 +487,7 @@ private fun OwnerPanel(
     onSmsSetup: () -> Unit,
     onRequestCamera: () -> Unit,
     onOpenLocationSettings: () -> Unit,
-    onRestartLocation: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onShowGuide: () -> Unit
 ) {
     val context = LocalContext.current
@@ -532,11 +521,11 @@ private fun OwnerPanel(
         else -> false to "not set up"
     }
     val (notifOk, notifStatus) = permStatus(notificationsGranted, "granted")
-    // The location service refreshes this stamp on start, request, fix and its
-    // 15-min heartbeat. Older than 20 min (or 0) means the phone killed it.
-    val serviceSeenAt = if (refreshKey >= 0) GuardianPrefs.locationServiceSeenAt(context) else 0L
-    val serviceAlive = permissionsActive && serviceSeenAt > 0L &&
-        System.currentTimeMillis() - serviceSeenAt < 20 * 60_000L
+    // "Allow all the time" location: lets an on-demand fix run while Notes is
+    // in the background. While the app is open, normal location is enough.
+    val bgLocationGranted = refreshKey >= 0 && LocationStore.hasBackgroundLocation(context)
+    val bgLocationOk = permissionsActive && locationGranted && bgLocationGranted
+    val liveNow = sharing && mode == "live"
 
     Column(
         modifier = Modifier
@@ -584,9 +573,16 @@ private fun OwnerPanel(
                     }
                     InfoLine(
                         "Presence",
-                        if (online) (if (mode == "—" || !sharing) "online" else "online · $mode") else "offline"
+                        if (online) (if (!sharing) "online" else if (liveNow) "online · live" else "online · standby") else "offline"
                     )
-                    InfoLine("Location", if (sharing) "sharing · $mode" else "disconnected")
+                    InfoLine(
+                        "Location",
+                        when {
+                            !sharing -> "disconnected"
+                            liveNow -> "live (temporary)"
+                            else -> "on demand · idle"
+                        }
+                    )
                     InfoLine("Last SMS", lastSms ?: "none yet")
                     if (lastSms == null) {
                         Text(
@@ -600,8 +596,8 @@ private fun OwnerPanel(
 
                 SectionCard(title = "Sharing & alarm", tone = if (sharing) Green else Amber) {
                     Text(
-                        if (sharing) "All set — sharing is on and a notification stays visible."
-                        else "Sharing is disconnected — location is off. One tap asks for Location, Camera and Notifications, then starts sharing again.",
+                        if (sharing) "Sharing is on. Location is collected only on demand — when the console taps “Get location now”, or while Live mode is on. Nothing tracks while idle."
+                        else "Sharing is disconnected — location is off. One tap asks for Location, Camera and Notifications, then turns sharing back on.",
                         color = Color.White, style = MaterialTheme.typography.bodySmall
                     )
                     Button(
@@ -714,10 +710,25 @@ private fun OwnerPanel(
                 color = Muted, style = MaterialTheme.typography.bodySmall
             )
             PermissionLine("Location", locationOk, locationStatus)
+            PermissionLine("Background location", bgLocationOk, when {
+                !permissionsActive -> "disconnected"
+                !locationGranted -> "not granted"
+                bgLocationGranted -> "allow all the time"
+                else -> "while app open only"
+            })
             PermissionLine("Camera", cameraOk, cameraStatus)
             PermissionLine("SMS trigger", smsOk, smsStatus)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 PermissionLine("Notifications", notifOk, notifStatus)
+            }
+            if (permissionsActive && locationGranted && !bgLocationGranted) {
+                Text(
+                    "To answer “Get location now” while Notes is in the background, set Location to “Allow all the time” in app settings. While Notes is open, on-demand works without it.",
+                    color = Amber, style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open app settings")
+                }
             }
             if (!cameraGranted) {
                 Text(
@@ -733,28 +744,9 @@ private fun OwnerPanel(
         if (permissionsActive) {
             SectionCard(
                 title = "Location check",
-                tone = if (locationOk && systemLocationOn && serviceAlive) Green else Amber
+                tone = if (locationOk && systemLocationOn && bgLocationGranted) Green else Amber
             ) {
                 val fix = latestFixState(context)
-                PermissionLine(
-                    "Location service",
-                    serviceAlive,
-                    when {
-                        !locationGranted -> "not granted"
-                        serviceAlive -> "running"
-                        else -> "stopped by phone"
-                    }
-                )
-                if (locationGranted && !serviceAlive) {
-                    Text(
-                        "The phone stopped the background location service, so no point can be sent. " +
-                            "Tap Restart, then allow Notes battery = No restrictions / Autostart.",
-                        color = Amber, style = MaterialTheme.typography.bodySmall
-                    )
-                    OutlinedButton(onClick = onRestartLocation, modifier = Modifier.fillMaxWidth()) {
-                        Text("Restart location service")
-                    }
-                }
                 PermissionLine(
                     "Phone location (GPS)",
                     systemLocationOn,
@@ -767,6 +759,26 @@ private fun OwnerPanel(
                     )
                     OutlinedButton(onClick = onOpenLocationSettings, modifier = Modifier.fillMaxWidth()) {
                         Text("Open phone Location settings")
+                    }
+                }
+                InfoLine(
+                    "Location mode",
+                    when {
+                        liveNow -> "Live (temporary)"
+                        else -> "On demand — idle"
+                    }
+                )
+                InfoLine(
+                    "Background location",
+                    if (bgLocationGranted) "allowed all the time" else "only while app open"
+                )
+                if (!bgLocationGranted) {
+                    Text(
+                        "Without “Allow all the time”, the console's “Get location now” only works while Notes is open on this phone. Open app settings → Permissions → Location → Allow all the time.",
+                        color = Amber, style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
+                        Text("Open app settings")
                     }
                 }
                 InfoLine("Last GPS fix", fix)

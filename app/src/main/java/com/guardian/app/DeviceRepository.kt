@@ -24,6 +24,7 @@ object GuardianPrefs {
     private const val LAST_SMS_AT = "lastSmsAt"
     private const val LAST_SMS = "lastSms"
     private const val LOCATION_SERVICE_AT = "locationServiceAt"
+    private const val FIX_COUNT = "fixCount"
 
     private fun prefs(c: Context) = c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -85,6 +86,13 @@ object GuardianPrefs {
     }
 
     fun locationServiceSeenAt(c: Context): Long = prefs(c).getLong(LOCATION_SERVICE_AT, 0L)
+
+    /** Total location fixes this install has sent (diagnostics only). */
+    fun bumpFixCount(c: Context): Int {
+        val next = prefs(c).getInt(FIX_COUNT, 0) + 1
+        prefs(c).edit().putInt(FIX_COUNT, next).apply()
+        return next
+    }
 }
 
 /**

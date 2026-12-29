@@ -17,6 +17,18 @@ import com.google.firebase.database.database
  * online=false whenever the phone loses its connection.
  */
 object Presence {
+    /**
+     * What the console should show for location right now:
+     *  - "off"     sharing switched off on the phone
+     *  - "live"    a temporary Live mode session is running
+     *  - "standby" sharing is on, but location is on demand only (idle)
+     */
+    fun currentMode(context: Context): String = when {
+        !GuardianPrefs.isSharing(context) -> "off"
+        LocationForegroundService.isLiveRunning -> "live"
+        else -> "standby"
+    }
+
     fun heartbeat(context: Context, mode: String? = null) {
         val deviceId = GuardianPrefs.deviceId(context)
         val ref = Firebase.database.reference
