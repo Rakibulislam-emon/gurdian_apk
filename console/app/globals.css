@@ -1,0 +1,227 @@
+﻿@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  scrollbar-color: #223047 #05080d;
+}
+
+body {
+  @apply bg-ink-950 font-sans text-mist-50 antialiased;
+  background-image:
+    radial-gradient(900px 480px at 88% -8%, rgba(95, 227, 161, 0.07), transparent 65%),
+    radial-gradient(720px 420px at -12% 0%, rgba(92, 200, 255, 0.05), transparent 60%);
+  background-attachment: fixed;
+  min-height: 100vh;
+}
+
+::selection {
+  background: rgba(95, 227, 161, 0.28);
+  color: #eef3f9;
+}
+
+@layer base {
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    @apply outline-none ring-2 ring-signal ring-offset-2 ring-offset-ink-950;
+  }
+}
+
+@layer components {
+  /* Faint engineering grid, masked so it fades away from the top of the page. */
+  .bg-blueprint {
+    background-image:
+      linear-gradient(to right, rgba(148, 172, 205, 0.05) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(148, 172, 205, 0.05) 1px, transparent 1px);
+    background-size: 56px 56px;
+    -webkit-mask-image: radial-gradient(ellipse 85% 55% at 50% 0%, #000 30%, transparent 78%);
+    mask-image: radial-gradient(ellipse 85% 55% at 50% 0%, #000 30%, transparent 78%);
+  }
+
+  .panel {
+    @apply relative rounded-2xl border border-line bg-ink-900 shadow-panel;
+  }
+
+  .eyebrow {
+    @apply font-mono text-[10px] font-medium uppercase tracking-[0.22em] text-mist-500;
+  }
+
+  .field {
+    @apply w-full rounded-xl border border-line-strong bg-ink-950 px-3.5 py-2.5 text-base text-mist-50 placeholder:text-mist-600 transition-colors hover:border-mist-500 focus:border-signal focus:outline-none focus:ring-2 focus:ring-signal sm:text-sm;
+  }
+
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+    min-height: 2.75rem;
+    padding: 0 1rem;
+  }
+
+  .btn-ghost {
+    @apply btn border border-line bg-transparent text-mist-200 hover:border-line-strong hover:bg-ink-800 hover:text-mist-50;
+  }
+
+  .btn-signal {
+    @apply btn bg-signal text-ink-950 hover:bg-[#7CEBB4];
+  }
+
+  .btn-danger {
+    @apply btn bg-danger-deep text-white hover:bg-[#F25A60];
+  }
+
+  .btn-warn {
+    @apply btn border border-warn-line bg-warn-soft text-warn hover:bg-[rgba(244,184,96,0.18)];
+  }
+
+  .cmd {
+    @apply inline-flex items-center rounded-md border border-line-strong bg-ink-950 px-1.5 py-0.5 font-mono text-[11px] font-medium tracking-wide text-mist-100;
+  }
+
+  .icon-btn {
+    @apply inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line bg-transparent text-mist-300 transition-colors hover:border-line-strong hover:bg-ink-800 hover:text-mist-50;
+  }
+}
+
+/* Keep browser autofill on-palette instead of the default slate-blue wash. */
+.field:-webkit-autofill,
+.field:-webkit-autofill:hover,
+.field:-webkit-autofill:focus {
+  -webkit-text-fill-color: #eef3f9;
+  -webkit-box-shadow: 0 0 0 1000px #0c121c inset;
+  caret-color: #eef3f9;
+  transition: background-color 9999s ease-out 0s;
+}
+
+/* ---- Toast / notice entrance ---- */
+@keyframes gd-rise {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.gd-rise {
+  animation: gd-rise 0.22s ease-out both;
+}
+
+/* ---- Leaflet: night basemap chrome ---- */
+.leaflet-container {
+  /* Own stacking context so Leaflet panes (z-index 400–1000) never paint over the sticky header. */
+  isolation: isolate;
+  z-index: 0;
+  background: #0a111b;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 10px;
+  outline: none;
+}
+
+.leaflet-control-zoom {
+  border: 1px solid rgba(148, 172, 205, 0.2) !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+  box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.8) !important;
+}
+
+.leaflet-control-zoom a {
+  background: rgba(9, 14, 22, 0.92) !important;
+  color: #c2cfe0 !important;
+  border-bottom-color: rgba(148, 172, 205, 0.16) !important;
+  width: 34px !important;
+  height: 34px !important;
+  line-height: 32px !important;
+  font-size: 17px !important;
+}
+
+.leaflet-control-zoom a:hover {
+  background: #111927 !important;
+  color: #eef3f9 !important;
+}
+
+.leaflet-control-attribution {
+  background: rgba(5, 8, 13, 0.72) !important;
+  color: #6c7f98 !important;
+  border-top-left-radius: 8px;
+  padding: 2px 6px !important;
+  backdrop-filter: blur(6px);
+}
+
+.leaflet-control-attribution a {
+  color: #8b9db5 !important;
+}
+
+/* ---- Position marker ---- */
+.gd-marker {
+  position: relative;
+  width: 18px;
+  height: 18px;
+}
+
+.gd-marker-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 2;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 9999px;
+  background: #5fe3a1;
+  border: 2.5px solid #05080d;
+  box-shadow:
+    0 0 0 2px rgba(95, 227, 161, 0.5),
+    0 0 18px rgba(95, 227, 161, 0.7);
+}
+
+.gd-marker-ping {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 1;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 9999px;
+  background: rgba(95, 227, 161, 0.5);
+  animation: gd-ping 2.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.gd-marker-stale .gd-marker-dot {
+  background: #f4b860;
+  box-shadow:
+    0 0 0 2px rgba(244, 184, 96, 0.5),
+    0 0 14px rgba(244, 184, 96, 0.55);
+}
+
+.gd-marker-stale .gd-marker-ping {
+  display: none;
+}
+
+@keyframes gd-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  80%,
+  100% {
+    transform: scale(3.2);
+    opacity: 0;
+  }
+}
+
+/* ---- Motion preferences ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

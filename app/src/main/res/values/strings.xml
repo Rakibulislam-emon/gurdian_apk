@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Notes</string>
+    <string name="m0_title">Guardian</string>
+    <string name="m0_subtitle">Milestone 0 — toolchain check</string>
+    <string name="label_permissions">Permissions (nothing granted yet)</string>
+    <string name="label_device">Device</string>
+    <string name="label_build">Build</string>
+    <string name="perm_granted">Granted</string>
+    <string name="perm_denied">Not granted</string>
+    <string name="m0_footer">Next: pair with the console, then live location.</string>
+</resources>

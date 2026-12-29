@@ -1,0 +1,57 @@
+{
+  "rules": {
+    "devices": {
+      "$d": {
+        ".read": "auth != null && (root.child('users/' + auth.uid + '/devices/' + $d).exists() || root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid)",
+        "meta": {
+          ".write": "auth != null && (!data.exists() || !data.child('ownerUid').exists() || data.child('ownerUid').val() == auth.uid)"
+        },
+        "pairedAt": {
+          ".write": "auth != null && (root.child('users/' + auth.uid + '/devices/' + $d).exists() || root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid)"
+        },
+        "presence": {
+          ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid"
+        },
+        "listener": {
+          ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid"
+        },
+        "policy": {
+          ".write": "auth != null && (root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid || root.child('users/' + auth.uid + '/devices/' + $d).exists())"
+        },
+        "location": {
+          ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid"
+        },
+        "debug": {
+          ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid"
+        },
+        "phoneAlert": {
+          ".write": "auth != null && (root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid || root.child('users/' + auth.uid + '/devices/' + $d).exists())"
+        },
+        "commands": {
+          "$c": {
+            ".write": "auth != null && (root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid || root.child('users/' + auth.uid + '/devices/' + $d).exists())",
+            "status": { ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid" },
+            "errorCode": { ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid" },
+            "ackAt": { ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid" },
+            "doneAt": { ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid" }
+          }
+        },
+        "media": {
+          ".write": "auth != null && root.child('devices/' + $d + '/meta/ownerUid').val() == auth.uid"
+        }
+      }
+    },
+    "users": {
+      "$uid": {
+        ".read": "$uid == auth.uid",
+        ".write": "$uid == auth.uid"
+      }
+    },
+    "pairing": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    }
+  }
+}

@@ -1,0 +1,368 @@
+﻿"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { onAuthStateChanged, User } from "firebase/auth";
+import { get, onValue, ref, update } from "firebase/database";
+import { useRouter } from "next/navigation";
+import { auth, db } from "@/lib/firebase";
+import {
+  IconAlert,
+  IconArrowLeft,
+  IconCamera,
+  IconCheck,
+  IconImages,
+  IconX,
+  LogoMark,
+} from "@/components/icons";
+import { ago, formatBytes } from "@/lib/format";
+
+type Media = {
+  thumb?: string;
+  data?: string;
+  w?: number;
+  h?: number;
+  bytes?: number;
+  ts?: number;
+  facing?: string;
+};
+type Device = { id: string; name?: string };
+
+const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+const DAY = 24 * 60 * 60 * 1000;
+const PHOTO_CAP = 10;
+
+export default function MediaPage() {
+  const router = useRouter();
+  const [user, setUser] = useState<User | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selected, setSelected] = useState("");
+  const [media, setMedia] = useState<(Media & { id: string })[]>([]);
+  const [todayCount, setTodayCount] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [noticeTone, setNoticeTone] = useState<"ok" | "err">("ok");
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [facing, setFacing] = useState<"back" | "front">("back");
+
+  useEffect(() => {
+    const saved = window.localStorage.getItem("guardian_facing");
+    if (saved === "front" || saved === "back") setFacing(saved);
+  }, []);
+
+  function chooseFacing(value: "back" | "front") {
+    setFacing(value);
+    window.localStorage.setItem("guardian_facing", value);
+  }
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, (u) => {
+      if (!u) router.replace("/login");
+      else setUser(u);
+      setChecking(false);
+    });
+  }, [router]);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsub = onValue(ref(db, `users/${user.uid}/devices`), async (snap) => {
+      const ids = Object.keys((snap.val() as Record<string, boolean> | null) ?? {});
+      const list = await Promise.all(
+        ids.map(async (id) => {
+          const m = (await get(ref(db, `devices/${id}/meta`))).val() as { name?: string } | null;
+          return { id, name: m?.name };
+        })
+      );
+      setDevices(list);
+      setSelected((prev) => (prev && ids.includes(prev) ? prev : ids[0] ?? ""));
+    });
+    return unsub;
+  }, [user]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const unsub = onValue(ref(db, `devices/${selected}/media`), (snap) => {
+      const value = (snap.val() ?? {}) as Record<string, Media>;
+      const now = Date.now();
+      const all = Object.entries(value)
+        .map(([id, m]) => ({ ...m, id }))
+        .filter((m) => typeof m.ts === "number" && m.ts > now - SEVEN_DAYS)
+        .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+      setMedia(all);
+      setTodayCount(all.filter((m) => (m.ts ?? 0) > now - DAY).length);
+    });
+    return unsub;
+  }, [selected]);
+
+  // Close the lightbox with Escape.
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  const show = useCallback((message: string, tone: "ok" | "err" = "ok") => {
+    setNotice(message);
+    setNoticeTone(tone);
+    setTimeout(() => setNotice(""), 5000);
+  }, []);
+
+  async function requestPhoto() {
+    if (!selected) return;
+    if (todayCount >= PHOTO_CAP) {
+      show(`Daily limit reached (${PHOTO_CAP} photos). Try again tomorrow.`, "err");
+      return;
+    }
+    setBusy(true);
+    try {
+      const cmd = crypto.randomUUID();
+      const now = Date.now();
+      await update(ref(db, `devices/${selected}/commands/${cmd}`), {
+        type: "photo",
+        payload: { facing },
+        status: "pending",
+        createdAt: now,
+        expiresAt: now + 60_000,
+      });
+      // Wake the phone if Android has frozen the app in the background.
+      void fetch("/api/notify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: selected, type: "photo", commandId: cmd }),
+      }).catch(() => {});
+      show("Photo requested — waiting for the phone (up to 60 s).");
+    } catch (err) {
+      show(err instanceof Error ? err.message : "Could not send the request.", "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (checking) {
+    return (
+      <main className="grid min-h-screen place-items-center px-6">
+        <div className="flex flex-col items-center text-center">
+          <LogoMark className="h-12 w-12" />
+          <p className="mt-5 font-display text-3xl text-mist-50">Guardian</p>
+          <p className="mt-2 flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.22em] text-mist-500">
+            <span aria-hidden="true" className="h-1.5 w-1.5 animate-status-pulse rounded-full bg-signal" />
+            Loading photos
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  const remaining = Math.max(0, PHOTO_CAP - todayCount);
+  const lightboxItem = lightbox ? media.find((m) => (m.data || m.thumb) === lightbox) : undefined;
+
+  return (
+    <div className="relative flex min-h-screen flex-col">
+      <header className="sticky top-0 z-40 border-b border-line bg-[rgba(5,8,13,0.84)] backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-[1320px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+          <a
+            href="/dashboard"
+            className="flex min-w-0 items-center gap-2.5 rounded-xl"
+            aria-label="Guardian dashboard"
+          >
+            <LogoMark className="h-8 w-8 shrink-0" />
+            <span className="font-display text-[27px] leading-none tracking-[-0.01em] text-mist-50">
+              Guardian
+            </span>
+            <span className="eyebrow mt-1 hidden sm:inline">Photos</span>
+          </a>
+          <button
+            type="button"
+            onClick={() => router.push("/dashboard")}
+            className="btn-ghost h-10 min-h-0 px-3.5"
+          >
+            <IconArrowLeft className="h-4 w-4" />
+            Dashboard
+          </button>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-[1320px] flex-1 px-4 pb-12 pt-5 sm:px-6 sm:pt-6 lg:px-8">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="eyebrow">On-demand capture</p>
+            <h1 className="mt-2 font-display text-4xl leading-none text-mist-50 sm:text-5xl">
+              Photos
+            </h1>
+          </div>
+          <p className="inline-flex items-center gap-2 rounded-full border border-line bg-ink-900 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-mist-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-signal" />
+            {todayCount} of {PHOTO_CAP} today
+          </p>
+        </div>
+
+        {notice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`gd-rise mt-5 flex items-start gap-3 rounded-xl border px-4 py-3 text-sm text-mist-100 ${
+              noticeTone === "ok"
+                ? "border-signal-line bg-signal-soft"
+                : "border-danger-line bg-danger-soft"
+            }`}
+          >
+            <span className={`mt-0.5 shrink-0 ${noticeTone === "ok" ? "text-signal" : "text-danger"}`}>
+              {noticeTone === "ok" ? (
+                <IconCheck className="h-4 w-4" />
+              ) : (
+                <IconAlert className="h-4 w-4" />
+              )}
+            </span>
+            <p className="min-w-0 flex-1 break-words leading-relaxed">{notice}</p>
+          </div>
+        )}
+
+        {/* Capture controls */}
+        <section className="panel mt-5 overflow-hidden" aria-label="Capture controls">
+          <div className="flex flex-col gap-5 p-5 sm:p-6 lg:flex-row lg:items-end lg:justify-between">
+            <div className="flex min-w-0 flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-end sm:gap-8">
+              <div className="min-w-0">
+                <p className="eyebrow">Phone</p>
+                <p className="mt-2 truncate text-base font-semibold text-mist-50">
+                  {devices[0]?.name ?? (devices[0] ? devices[0].id.slice(0, 8) : "No device paired")}
+                </p>
+              </div>
+              <fieldset>
+                <legend className="eyebrow">Camera</legend>
+                <div className="mt-2 inline-flex rounded-xl border border-line bg-ink-950 p-1">
+                  {(["back", "front"] as const).map((side) => {
+                    const active = facing === side;
+                    return (
+                      <label key={side} className="relative cursor-pointer">
+                        <input
+                          type="radio"
+                          name="facing"
+                          className="peer sr-only"
+                          checked={active}
+                          onChange={() => chooseFacing(side)}
+                        />
+                        <span
+                          className={`block min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium capitalize transition-colors ${
+                            active
+                              ? "bg-signal text-ink-950"
+                              : "text-mist-300 hover:text-mist-50"
+                          } peer-focus-visible:ring-2 peer-focus-visible:ring-signal`}
+                        >
+                          {side} camera
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            </div>
+
+            <div className="flex flex-col gap-2 lg:items-end">
+              <button
+                type="button"
+                onClick={requestPhoto}
+                disabled={busy || !selected || todayCount >= PHOTO_CAP}
+                className="btn-signal h-12 w-full px-6 text-base sm:w-auto"
+              >
+                <IconCamera className="h-[18px] w-[18px]" />
+                {busy ? "Requesting…" : "Take photo"}
+              </button>
+              <p className="text-xs leading-relaxed text-mist-500">
+                {remaining} left today · requests expire after 60 s.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Gallery */}
+        {media.length === 0 ? (
+          <section className="mt-5 grid place-items-center rounded-2xl border border-dashed border-line-strong bg-ink-900 px-6 py-16 text-center">
+            <span className="grid h-12 w-12 place-items-center rounded-2xl border border-line bg-ink-900 text-mist-400">
+              <IconImages className="h-5 w-5" />
+            </span>
+            <p className="mt-4 font-display text-2xl text-mist-50">No photos in the last 7 days</p>
+            <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-mist-400">
+              Tap “Take photo” above to capture one. Photos are kept here for seven days.
+            </p>
+          </section>
+        ) : (
+          <ul className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4">
+            {media.map((m) => {
+              const src = m.thumb || m.data;
+              const full = m.data || m.thumb || null;
+              return (
+                <li key={m.id}>
+                  <button
+                    type="button"
+                    onClick={() => setLightbox(full)}
+                    disabled={!full}
+                    aria-label={`Open photo captured ${ago(m.ts)}, ${m.facing ?? "back"} camera`}
+                    className="group block w-full overflow-hidden rounded-2xl border border-line bg-ink-900 text-left transition-colors hover:border-line-strong disabled:cursor-default"
+                  >
+                    <span className="relative block aspect-[4/3] overflow-hidden bg-ink-850">
+                      {src ? (
+                        <img
+                          src={`data:image/jpeg;base64,${src}`}
+                          alt={`Capture from the ${m.facing ?? "back"} camera, ${ago(m.ts)}`}
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <span className="grid h-full w-full place-items-center text-xs text-mist-600">
+                          no image
+                        </span>
+                      )}
+                      <span className="absolute left-2 top-2 rounded-md border border-white/10 bg-[rgba(5,8,13,0.72)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.14em] text-mist-200 backdrop-blur-sm">
+                        {m.facing ?? "back"}
+                      </span>
+                    </span>
+                    <span className="flex items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-[11px] text-mist-400">
+                      <span className="truncate">{ago(m.ts)}</span>
+                      <span className="shrink-0 text-mist-500">{formatBytes(m.bytes)}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </main>
+
+      {lightbox && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Photo viewer"
+          className="fixed inset-0 z-50 flex flex-col bg-[rgba(5,8,13,0.95)] backdrop-blur-md"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-6">
+            <p className="eyebrow truncate">
+              {lightboxItem
+                ? `${ago(lightboxItem.ts)} · ${lightboxItem.facing ?? "back"} camera · ${formatBytes(lightboxItem.bytes)}`
+                : "Photo"}
+            </p>
+            <button
+              type="button"
+              onClick={() => setLightbox(null)}
+              aria-label="Close photo"
+              className="icon-btn"
+            >
+              <IconX className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="flex flex-1 items-center justify-center overflow-hidden px-4 pb-6 sm:px-8">
+            <img
+              src={`data:image/jpeg;base64,${lightbox}`}
+              alt={lightboxItem ? `Full photo from ${lightboxItem.facing ?? "back"} camera` : "Full photo"}
+              className="max-h-full max-w-full rounded-xl border border-line object-contain"
+              onClick={(e) => e.stopPropagation()}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FBBF24</color>
+    <color name="notes_paper">#FBFAF7</color>
+    <color name="notes_ink">#111827</color>
+</resources>

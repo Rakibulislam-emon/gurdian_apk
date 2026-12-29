@@ -1,0 +1,18 @@
+﻿import { readFileSync } from "node:fs";
+import { createSign } from "node:crypto";
+const sa = JSON.parse(readFileSync(new URL("../service-account.json", import.meta.url), "utf8"));
+const DB = "https://guardian-home-78c07-default-rtdb.asia-southeast1.firebasedatabase.app";
+const now = Math.floor(Date.now()/1000);
+const claims = { iss: sa.client_email, scope: "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now+3600 };
+const h = Buffer.from(JSON.stringify({alg:"RS256",typ:"JWT"})).toString("base64url");
+const p = Buffer.from(JSON.stringify(claims)).toString("base64url");
+const s = createSign("RSA-SHA256"); s.update(`${h}.${p}`);
+const jwt = `${h}.${p}.${s.sign(sa.private_key,"base64url")}`;
+const tok = (await (await fetch("https://oauth2.googleapis.com/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"urn:ietf:params:oauth:grant-type:jwt-bearer",assertion:jwt})})).json()).access_token;
+const auth = `access_token=${encodeURIComponent(tok)}`;
+const dev = "2038cc19-09cd-40a7-bfb6-09adb0a3296d";
+const cmds = await (await fetch(`${DB}/devices/${dev}/commands.json?${auth}`)).json();
+const list = Object.entries(cmds ?? {}).filter(([,c]) => c.type === "alert").sort((a,b)=>(b[1].createdAt??0)-(a[1].createdAt??0)).slice(0,3);
+console.log("latest alerts:");
+for (const [id,c] of list) console.log(id, JSON.stringify(c));
+console.log("policy:", await (await fetch(`${DB}/devices/${dev}/policy.json?${auth}`)).text());

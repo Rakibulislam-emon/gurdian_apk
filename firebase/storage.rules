@@ -1,0 +1,20 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Photos are written by the phone, read only through 15-minute signed URLs
+    // minted by the Next.js route (Admin SDK) - never by direct client read.
+    match /devices/{deviceId}/photos/{file} {
+      allow read: if false;
+      allow write: if request.auth != null
+                   && request.resource.size < 5 * 1024 * 1024
+                   && request.resource.contentType.matches('image/.*');
+      allow delete: if false;   // pruning happens server-side with admin credentials
+    }
+
+    // Everything else stays closed.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
