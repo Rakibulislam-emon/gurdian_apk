@@ -90,6 +90,13 @@
 
 ## 4. Timeline
 
+### Step 45 - 2026-12-29 - Project pushed to GitHub (`Rakibulislam-emon/gurdian_apk`)
+
+- Initialized git in `Z:\android_apk` (branch `main`), added a proper `README.md` (project overview, layout, build/run steps, secret hygiene), extended `.gitignore` (`*.tsbuildinfo`, `.kotlin/`, `.firebase/`, `*.log`, `console/out/`).
+- First commit `b69c9e0` ("Initial commit: Guardian Android app + Next.js console"), 118 files (~0.5 MB): `app/` sources, `console/` sources + scripts, `firebase/`, `gradle/` wrapper, docs, 8 screenshots. Pushed to `https://github.com/Rakibulislam-emon/gurdian_apk.git` (empty repo → `main` created, tracks `origin/main`).
+- Verified not committed (still on disk, ignored): `guardian.jks`, `keystore.properties`, `local.properties`, `app/google-services.json`, `console/service-account.json`, `releases/*.apk`, `node_modules/`, `.next/`, build dirs, `.playwright-mcp/`. Scanned the index for passwords/private keys → none.
+- Note: repo contents include `apktracker.md` / `PROBLEM-REPORT.md` (console account email, device IDs, test pairing codes, old test siren codes) and emulator screenshots — make the GitHub repo private if that matters.
+
 ### Step 44 - 2026-12-29 - Console UI redesign: dashboard, login, photos (frontend only, no APK change)
 
 User request: redesign the console frontend (professional, responsive on every device) under the `ui-redesign` skill; presentational only, all data logic/routes/behaviour unchanged. Phone APK stays `releases\guardian-1.3.1.apk`; console still paired to real phone `1dad0ca7-cbad-4b85-8557-df085605a279`.
@@ -827,3 +834,4 @@ cd Z:\android_apk
 | 2026-12-29 | agent | Step 42: **4 taps** (was 7) + **v1.3.0/17** built (`guardian-1.3.0.apk`) and emulator-verified; map confirmed to render only with `location/current`; real-phone (Xiaomi 23053RN02I, `72eb7e16-...`) map missing with sharing=true, presence online, no crash and no `location` for 2.5 min - root cause not found without on-device diagnostics |
 | 2026-12-29 | agent | Step 43: **v1.3.1/18** built (`guardian-1.3.1.apk`, 9,124,225 bytes, sha256 `973B538B...`) - Stop sharing now shows all permission rows "disconnected", presence mode "off"/sharing false, dashboard hides map and shows "Location sharing is disconnected on the phone"; `LocationForegroundService` writes `debug/location` diagnostics, catches FGS/request errors, requests an initial fix, adds platform GPS fallback + service-alive stamp (panel shows "stopped by phone" + Restart button); dashboard shows location diagnostics + last app error; verified enable/stop/kill/restart on emulator, emulator unpaired (console mapping empty, pairing form ready for real phone) |
 | 2026-12-29 | agent | Step 44: **Console UI redesign** (frontend only, no APK change) - new design system (ink/mist/signal tokens, Instrument Serif + Manrope + JetBrains Mono, inline SVG icons, dark Esri map), dashboard split into useDashboard hook + presentational DashboardView (masthead vitals rail, 01 Location, 02 Cadence tiles, 03 Alert & siren, 04 Diagnostics, sticky mobile alert bar), login + photos restyled; fixed Tailwind rgba-opacity build error, Leaflet-over-header stacking bug, mobile wrapping/truncation nits; verified with Playwright at 1440/768/390 (real phone read-only + temp preview states, 0 console errors, tsc exit 0, npm run build OK) |
+| 2026-12-29 | agent | Step 45: **GitHub push** - git init in `Z:\android_apk` (main), new README.md, .gitignore additions; commit `b69c9e0` with 118 files pushed to `Rakibulislam-emon/gurdian_apk`; secrets (jks, keystore.properties, google-services.json, service-account.json, APKs) excluded and verified not in index |
