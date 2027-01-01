@@ -90,6 +90,21 @@
 
 ## 4. Timeline
 
+### Step 49 - 2027-01-01 - Triple Volume Up on Notes sounds the PC/dashboard alarm (v1.4.2/21)
+
+User request: pressing the Volume Up button 3 times inside the app (plain Notes screen) should ring the reverse alarm on the dashboard / PC — the same reverse siren as holding + for 2.5 s or "Sound PC alarm" (the "@siren" text idea was dropped). Phone-only change; no console, Firebase rules or npm changes. Phone APK becomes `releases\guardian-1.4.2.apk` (versionCode 21, versionName 1.4.2, same signing key `29c42b53...`, sha256 `508FE8D3...`); it installs over 1.4.1.
+
+Phone (`app/src/main/java/com/guardian/app/MainActivity.kt`, `app/build.gradle.kts`):
+- `MainActivity.dispatchKeyEvent`: while the plain Notes face is visible (`!showPanel`), every `KEYCODE_VOLUME_UP` is consumed (no volume change/HUD) and non-repeat `ACTION_DOWN` events are counted; 3 presses within a 1.5 s window invoke the latest `sendPcAlarm()` closure (same path as the FAB long-press / owner-panel button → `DeviceRepository.sendPhoneAlert()` writes `devices/{id}/phoneAlert {at, kind:"alarm", status:"pending"}`; toast "Alarm sent to PC" / "Alarm not sent"). Hold repeats are ignored. Owner panel and other screens are not touched: Volume Up works normally there.
+- `GuardianRoot` passes Notes visibility and the alarm handler to the activity (`rememberUpdatedState` so `paired` is never stale).
+- Owner panel tip updated: "holding + on the Notes screen for 2.5 seconds, or pressing Volume Up 3 times quickly, also sounds the PC alarm."
+- `versionCode` 20 → 21, `versionName` 1.4.1 → 1.4.2.
+
+Verification:
+- `:app:assembleRelease` BUILD SUCCESSFUL; `releases\guardian-1.4.2.apk` 9,140,953 bytes, versionCode 21 / versionName 1.4.2, signer `29c42b53c5f8...` (same key), minSdk 26 / targetSdk 35.
+- Android 15 emulator `guardian_api35` (linked test device `47bd8615-6e0a-4a66-999c-a9515a063a7b`, "Google sdk_gphone64_x86_64"): on Notes, media volume stayed 5 after volume-up presses (consumed, no HUD, no volume dialog); 2 presses → no alarm; 2 presses + 1 press after a >1.5 s gap → no alarm (window reset); 3 rapid presses → toast "Alarm sent to PC" and `phoneAlert {at, kind:"alarm", status:"pending"}`; the console dashboard tab showed the "Phone requested alarm — Received 0s ago from Google sdk_gphone64_x86_64" banner and the phone tab badge "ALARM REQUESTED"; "Stop alarm" cleared the banner and set `phoneAlert` `seen`/`ackBy:"console"`. On the owner panel volume up behaved normally (5 → 6) and the updated tip text was shown.
+- Not yet tested on the real Xiaomi / HONOR hardware.
+
 ### Step 48 - 2027-01-01 - Dashboard "Stop sound" for the phone siren (v1.4.1/20)
 
 User request: add a way to turn the phone sound alert OFF from the dashboard (previously the siren could only be stopped by the siren PIN on the phone or SMS `STOP <pin>`); do it now, no separate release cycle. Phone APK becomes `releases\guardian-1.4.1.apk` (versionCode 20, versionName 1.4.1, same signing key `29c42b53...`, sha256 `902F1A11...`); it installs over 1.4.0. No Firebase rules change, no new npm deps.

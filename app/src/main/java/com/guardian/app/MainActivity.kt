@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -53,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,13 +83,45 @@ class MainActivity : ComponentActivity() {
     // view after a correct PIN, even if the owner panel was left open.
     private val showNotesRequest = mutableStateOf(0)
 
+    // Triple-click Volume Up on the plain Notes screen sounds the PC dashboard
+    // alarm (the same reverse alarm as holding + for 2.5 s). Volume Up is
+    // consumed while Notes is visible, so the gesture leaves no volume HUD.
+    private var notesVisible = false
+    private var tripleVolumeUpHandler: (() -> Unit)? = null
+    private var volumeUpTaps = 0
+    private var volumeUpWindowStart = 0L
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && notesVisible) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - volumeUpWindowStart > VOLUME_TRIPLE_WINDOW_MS) {
+                    volumeUpWindowStart = now
+                    volumeUpTaps = 0
+                }
+                volumeUpTaps += 1
+                if (volumeUpTaps >= 3) {
+                    volumeUpTaps = 0
+                    volumeUpWindowStart = 0L
+                    tripleVolumeUpHandler?.invoke()
+                }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Green)) {
                 val resetRequest by showNotesRequest
-                GuardianRoot(resetPanelRequest = resetRequest)
+                GuardianRoot(
+                    resetPanelRequest = resetRequest,
+                    onNotesVisibleChange = { notesVisible = it },
+                    registerTripleVolumeUp = { handler -> tripleVolumeUpHandler = handler }
+                )
             }
         }
     }
@@ -103,6 +137,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_SHOW_NOTES = "showNotesHome"
+        private const val VOLUME_TRIPLE_WINDOW_MS = 1_500L
     }
 }
 
@@ -117,7 +152,11 @@ class MainActivity : ComponentActivity() {
  * depend on leaving the owner panel open.
  */
 @Composable
-private fun GuardianRoot(resetPanelRequest: Int = 0) {
+private fun GuardianRoot(
+    resetPanelRequest: Int = 0,
+    onNotesVisibleChange: (Boolean) -> Unit = {},
+    registerTripleVolumeUp: (((() -> Unit)?) -> Unit) = {}
+) {
     val context = LocalContext.current
     val repo = remember { DeviceRepository(context) }
     val view = LocalView.current
@@ -128,6 +167,12 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
     // never to the owner panel that may have been open before the alarm rang.
     LaunchedEffect(resetPanelRequest) {
         if (resetPanelRequest > 0) showPanel = false
+    }
+
+    // Hardware Volume Up (3×) is only honoured on the plain Notes face.
+    DisposableEffect(showPanel) {
+        onNotesVisibleChange(!showPanel)
+        onDispose { onNotesVisibleChange(false) }
     }
     var code by remember { mutableStateOf<String?>(null) }
     var paired by remember { mutableStateOf(GuardianPrefs.isPaired(context)) }
@@ -291,6 +336,14 @@ private fun GuardianRoot(resetPanelRequest: Int = 0) {
                 Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    // Triple Volume Up on Notes invokes the latest sendPcAlarm closure, so it
+    // always sees the current `paired` state.
+    val latestSendPcAlarm by rememberUpdatedState { sendPcAlarm() }
+    DisposableEffect(Unit) {
+        registerTripleVolumeUp { latestSendPcAlarm() }
+        onDispose { registerTripleVolumeUp(null) }
     }
 
     // Restore the command listener after a restart. It uses the specialUse
@@ -627,7 +680,7 @@ private fun OwnerPanel(
                         )
                     }
                     Text(
-                        "Tip: holding + on the Notes screen for 2.5 seconds also sounds the PC alarm.",
+                        "Tip: holding + on the Notes screen for 2.5 seconds, or pressing Volume Up 3 times quickly, also sounds the PC alarm.",
                         color = Muted, style = MaterialTheme.typography.bodySmall
                     )
                 }
