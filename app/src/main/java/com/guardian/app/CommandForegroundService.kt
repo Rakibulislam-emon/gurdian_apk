@@ -239,6 +239,11 @@ class CommandForegroundService : LifecycleService() {
                     }
                     "location_now" -> scope.launch { handleLocationNow(id) }
                     "alert" -> handleAlert(id)
+                    "stop_alert" -> {
+                        val target = snapshot.child("payload/targetCommandId")
+                            .getValue(String::class.java)
+                        handleStopAlert(id, target)
+                    }
                     "unpair" -> scope.launch {
                         // Drops back to pairing mode; clears shared data so the
                         // console starts empty when this phone pairs again.
@@ -452,6 +457,41 @@ class CommandForegroundService : LifecycleService() {
     }
 
     /* ---------------- Siren ------------------------------------------------- */
+
+    /**
+     * Dashboard "Stop sound": same stop path as SMS STOP / the PIN keypad
+     * (siren off, notification cleared, keypad screen dismissed). The original
+     * alert command is marked seen with REMOTE_STOP so the console stops
+     * showing "Ringing" even when no keypad screen was on top.
+     */
+    private fun handleStopAlert(stopCommandId: String, targetCommandId: String?) {
+        runCatching { AlertLauncher.stop(this) }
+        if (!targetCommandId.isNullOrBlank()) {
+            val ref = Firebase.database.reference
+                .child("devices").child(GuardianPrefs.deviceId(this))
+                .child("commands").child(targetCommandId)
+            runCatching {
+                ref.runTransaction(object : com.google.firebase.database.Transaction.Handler {
+                    override fun doTransaction(current: com.google.firebase.database.MutableData):
+                        com.google.firebase.database.Transaction.Result {
+                        val status = current.child("status").getValue(String::class.java)
+                        if (status == "pending" || status == "ringing") {
+                            current.child("status").value = "seen"
+                            current.child("errorCode").value = "REMOTE_STOP"
+                            current.child("ackAt").value = ServerValue.TIMESTAMP
+                        }
+                        return com.google.firebase.database.Transaction.success(current)
+                    }
+                    override fun onComplete(
+                        error: DatabaseError?,
+                        committed: Boolean,
+                        snapshot: DataSnapshot?
+                    ) { /* status write is best effort */ }
+                })
+            }
+        }
+        setStatus(stopCommandId, "done")
+    }
 
     private fun handleAlert(commandId: String) {
         // Rate limit: at most 10 alerts/hour (defence in depth; console also limits).

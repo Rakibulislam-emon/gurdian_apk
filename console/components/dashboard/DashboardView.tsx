@@ -21,6 +21,7 @@ import {
   IconRadio,
   IconRadioTower,
   IconSiren,
+  IconStop,
   IconUnlink,
   IconWifi,
   IconX,
@@ -135,11 +136,25 @@ function alertSummary(s: AlertState, now: number) {
     s.status === "ringing"
       ? "Ringing on phone"
       : s.status === "seen"
-        ? "Seen on phone"
+        ? s.errorCode === "REMOTE_STOP"
+          ? "Stopped from dashboard"
+          : "Seen on phone"
         : s.status === "pending"
           ? "Pending on phone"
           : s.status;
   return `${what} · ${ago(s.sentAt, now)}`;
+}
+
+/** Phone app 1.4.1+ handles the dashboard's `stop_alert` command. */
+function supportsRemoteStop(meta?: Meta): boolean {
+  if (!meta) return false;
+  if (typeof meta.versionCode === "number") return meta.versionCode >= 20;
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(meta.appVersion ?? "");
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  return major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 1)));
 }
 
 function networkLabel(net?: string) {
@@ -966,6 +981,8 @@ function AlertPanel({
   phoneOnline,
   alertBusy,
   alertState,
+  alertStopBusy,
+  stopSupported,
   soundReady,
   sirenPin,
   isDefaultPin,
@@ -973,6 +990,7 @@ function AlertPanel({
   onPinInput,
   onSavePin,
   onSendAlert,
+  onStopAlert,
   onEnablePcSound,
   triggers,
   smsDebug,
@@ -981,6 +999,8 @@ function AlertPanel({
   phoneOnline: boolean;
   alertBusy: boolean;
   alertState: AlertState | null;
+  alertStopBusy: boolean;
+  stopSupported: boolean;
   soundReady: boolean;
   sirenPin: string;
   isDefaultPin: boolean;
@@ -988,6 +1008,7 @@ function AlertPanel({
   onPinInput: (value: string) => void;
   onSavePin: () => void;
   onSendAlert: () => void;
+  onStopAlert: () => void;
   onEnablePcSound: () => void;
   triggers: DashboardModel["triggers"];
   smsDebug: DashboardModel["smsDebug"];
@@ -995,6 +1016,8 @@ function AlertPanel({
 }) {
   const alertDisabled =
     alertBusy || !phoneOnline || alertState?.status === "ringing";
+  const alertActive = alertState?.status === "ringing" || alertState?.status === "pending";
+  const stopDisabled = alertStopBusy || !phoneOnline || !stopSupported;
 
   function submitPin(e: FormEvent) {
     e.preventDefault();
@@ -1020,7 +1043,8 @@ function AlertPanel({
         <div className="border-b border-line p-5 sm:p-6 md:border-b-0 md:border-r lg:border-b lg:border-r-0">
           <p className="eyebrow">Phone siren</p>
           <p className="mt-2 text-sm leading-relaxed text-mist-400">
-            Rings the phone siren over the internet. Only works while the phone is online.
+            Rings the phone siren over the internet. Only works while the phone is online — stop it
+            here, or with the siren code on the phone.
           </p>
 
           <button
@@ -1033,6 +1057,33 @@ function AlertPanel({
             <IconSiren className="h-5 w-5" />
             {alertBusy ? "Sending…" : !phoneOnline ? "Sound alert (phone offline)" : "Sound alert"}
           </button>
+
+          {alertActive && (
+            <>
+              <button
+                type="button"
+                onClick={onStopAlert}
+                disabled={stopDisabled}
+                title={
+                  !stopSupported
+                    ? "This phone runs app 1.4.0 or older — stop the siren with the code on the phone."
+                    : !phoneOnline
+                      ? "Phone is offline — enter the siren code on the phone."
+                      : undefined
+                }
+                className="btn-signal mt-2.5 h-12 w-full text-base"
+              >
+                <IconStop className="h-4 w-4" />
+                {alertStopBusy ? "Stopping…" : "Stop sound"}
+              </button>
+              {!stopSupported && (
+                <p className="mt-2 text-xs leading-relaxed text-warn">
+                  Stop from the dashboard needs phone app 1.4.1. On this phone, enter the siren
+                  code on the Notes PIN screen (or text STOP {sirenPin}).
+                </p>
+              )}
+            </>
+          )}
 
           <div className="mt-3 min-h-[44px] text-sm leading-relaxed">
             {!phoneOnline ? (
@@ -1057,20 +1108,35 @@ function AlertPanel({
                     </>
                   )}
                 </div>
+                {alertActive && (
+                  <p className="mt-2 text-xs leading-relaxed text-warn">
+                    The siren stays ringing until someone enters the siren code on the phone’s PIN
+                    screen (or texts STOP {sirenPin} to the phone).
+                  </p>
+                )}
               </>
+            ) : alertActive && alertStopBusy ? (
+              <p className="text-signal">Stop sent — waiting for the phone to go silent.</p>
             ) : alertState?.status === "ringing" ? (
               <p className="text-danger">
-                Ringing on the phone. It keeps ringing until the siren code is typed on the phone.
+                Ringing on the phone.{" "}
+                {stopSupported
+                  ? "Tap Stop sound above — or type the siren code on the phone."
+                  : "It keeps ringing until the siren code is typed on the phone."}
               </p>
             ) : alertState?.status === "pending" ? (
               <p className="text-warn">Sent — waiting for the phone to start ringing.</p>
             ) : alertState?.status === "seen" ? (
               <p className="text-signal">
-                The phone confirmed the last alert and stopped ringing.
+                {alertState.errorCode === "REMOTE_STOP"
+                  ? "Stopped from the dashboard. The phone is silent."
+                  : "The phone confirmed the last alert and stopped ringing."}
               </p>
             ) : (
               <p className="text-mist-400">
-                Ready. The phone rings until the siren code is entered on it.
+                {stopSupported
+                  ? "Ready. The phone rings until you tap Stop sound here or enter the siren code on it."
+                  : "Ready. The phone rings until the siren code is entered on it."}
               </p>
             )}
           </div>
@@ -1569,41 +1635,78 @@ function MobileAlertBar({
   phoneOnline,
   alertBusy,
   alertState,
+  alertStopBusy,
+  stopSupported,
   now,
   onSendAlert,
+  onStopAlert,
 }: {
   phoneOnline: boolean;
   alertBusy: boolean;
   alertState: AlertState | null;
+  alertStopBusy: boolean;
+  stopSupported: boolean;
   now: number;
   onSendAlert: () => void;
+  onStopAlert: () => void;
 }) {
+  const alertActive = alertState?.status === "ringing" || alertState?.status === "pending";
   const disabled = alertBusy || !phoneOnline || alertState?.status === "ringing";
+  const stopDisabled = alertStopBusy || !phoneOnline || !stopSupported;
   const line = !phoneOnline
     ? "Blocked — phone is offline"
-    : alertState
-      ? alertSummary(alertState, now)
-      : "Rings the phone siren";
+    : alertActive && alertStopBusy
+      ? "Stop sent — waiting for the phone"
+      : alertState
+        ? alertSummary(alertState, now)
+        : "Rings the phone siren";
 
   return (
     <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-[rgba(5,8,13,0.92)] px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl lg:hidden">
       <div className="mx-auto flex max-w-[1320px] items-center gap-3">
         <div className="min-w-0 flex-1">
-          <p className="eyebrow">Sound alert</p>
-          <p className={`mt-0.5 truncate text-xs ${!phoneOnline ? "text-warn" : "text-mist-300"}`}>
+          <p className="eyebrow">{alertActive ? "Phone siren" : "Sound alert"}</p>
+          <p
+            className={`mt-0.5 truncate text-xs ${
+              !phoneOnline
+                ? "text-warn"
+                : alertActive && !stopSupported
+                  ? "text-warn"
+                  : "text-mist-300"
+            }`}
+          >
             {line}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onSendAlert}
-          disabled={disabled}
-          title={phoneOnline ? undefined : "Phone is offline — alert blocked"}
-          className="btn-danger h-12 shrink-0 px-5 text-[15px]"
-        >
-          <IconSiren className="h-[18px] w-[18px]" />
-          {alertBusy ? "Sending…" : phoneOnline ? "Sound alert" : "Phone offline"}
-        </button>
+        {alertActive ? (
+          <button
+            type="button"
+            onClick={onStopAlert}
+            disabled={stopDisabled}
+            title={
+              !stopSupported
+                ? "This phone runs app 1.4.0 or older — stop the siren with the code on the phone."
+                : !phoneOnline
+                  ? "Phone is offline — enter the siren code on the phone."
+                  : undefined
+            }
+            className="btn-signal h-12 shrink-0 px-5 text-[15px]"
+          >
+            <IconStop className="h-[18px] w-[18px]" />
+            {alertStopBusy ? "Stopping…" : "Stop sound"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onSendAlert}
+            disabled={disabled}
+            title={phoneOnline ? undefined : "Phone is offline — alert blocked"}
+            className="btn-danger h-12 shrink-0 px-5 text-[15px]"
+          >
+            <IconSiren className="h-[18px] w-[18px]" />
+            {alertBusy ? "Sending…" : phoneOnline ? "Sound alert" : "Phone offline"}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1633,6 +1736,7 @@ export function DashboardView({
   locDebug,
   debugError,
   alertState,
+  alertStopBusy,
   locRequest,
   locSending,
   soundReady,
@@ -1655,6 +1759,7 @@ export function DashboardView({
   onRenameDevice,
   onUnpair,
   onSendAlert,
+  onStopAlert,
   onSavePin,
   onGetLocation,
   onToggleLive,
@@ -1707,6 +1812,7 @@ export function DashboardView({
   })();
 
   const sirenPin = policy.sirenPin ?? "0000";
+  const stopSupported = supportsRemoteStop(active);
   const liveActive = (policy.liveUntil ?? 0) > now;
   const liveMinutesLeft = Math.max(0, Math.round(((policy.liveUntil ?? 0) - now) / 60000));
   // App 1.3.x and older only ever reported "idle" / "moving" while its
@@ -1884,6 +1990,8 @@ export function DashboardView({
                   phoneOnline={phoneOnline}
                   alertBusy={alertBusy}
                   alertState={alertState}
+                  alertStopBusy={alertStopBusy}
+                  stopSupported={stopSupported}
                   soundReady={soundReady}
                   sirenPin={sirenPin}
                   isDefaultPin={!policy.sirenPin}
@@ -1891,6 +1999,7 @@ export function DashboardView({
                   onPinInput={setPinInput}
                   onSavePin={onSavePin}
                   onSendAlert={onSendAlert}
+                  onStopAlert={onStopAlert}
                   onEnablePcSound={onEnablePcSound}
                   triggers={triggers}
                   smsDebug={smsDebug}
@@ -1952,8 +2061,11 @@ export function DashboardView({
           phoneOnline={phoneOnline}
           alertBusy={alertBusy}
           alertState={alertState}
+          alertStopBusy={alertStopBusy}
+          stopSupported={stopSupported}
           now={now}
           onSendAlert={onSendAlert}
+          onStopAlert={onStopAlert}
         />
       )}
     </div>

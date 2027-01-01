@@ -90,7 +90,8 @@ export type LocDebug = {
 
 export type DebugError = { message?: string; ts?: number; version?: string };
 
-export type AlertState = { status: string; sentAt: number };
+/** Latest `alert` command. `errorCode` "REMOTE_STOP" means stopped from the dashboard. */
+export type AlertState = { id: string; status: string; sentAt: number; errorCode?: string };
 
 /** A `location_now` command as written back by the phone. */
 export type LocationRequestState = {

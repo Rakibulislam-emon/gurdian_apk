@@ -90,6 +90,26 @@
 
 ## 4. Timeline
 
+### Step 48 - 2027-01-01 - Dashboard "Stop sound" for the phone siren (v1.4.1/20)
+
+User request: add a way to turn the phone sound alert OFF from the dashboard (previously the siren could only be stopped by the siren PIN on the phone or SMS `STOP <pin>`); do it now, no separate release cycle. Phone APK becomes `releases\guardian-1.4.1.apk` (versionCode 20, versionName 1.4.1, same signing key `29c42b53...`, sha256 `902F1A11...`); it installs over 1.4.0. No Firebase rules change, no new npm deps.
+
+Phone (`app/src/main/java/com/guardian/app/`):
+- `CommandForegroundService`: new command `stop_alert` (`payload.targetCommandId` = the alert command being stopped). `handleStopAlert()` calls the same stop path as the PIN keypad / SMS `STOP` (`AlertLauncher.stop`: siren off, alert notification cancelled, keypad screens dismissed), then in a transaction marks the target alert `seen` + `errorCode=REMOTE_STOP` + `ackAt` only while it is still `pending`/`ringing` (so a stop can never clobber a newer alert), and marks the stop command `done`.
+- `GuardianMessagingService`: FCM `type=stop_alert` calls `stopIfStillValid(commandId)` for latency (same guard as alert ringing: honour only while that stop command is pending and unexpired), then starts the command service which records the final state in RTDB. Works while the screen is off and regardless of whether the keypad activity was shown.
+- `app/build.gradle.kts`: versionCode 19 → 20, versionName 1.4.0 → 1.4.1.
+
+Console (`console/`):
+- `types.ts`: `AlertState` now carries `id` and `errorCode`.
+- `useDashboard.ts`: alert command snapshot keeps `id`/`errorCode`; new `stopAlert(deviceId)` (online + active-alert guards, writes `{type:"stop_alert", payload:{targetCommandId}, status:"pending", createdAt, expiresAt:+60 s}` + `nudge()`), `alertStopBusy` state cleared when the alert leaves `pending`/`ringing` or after a 12 s safety timer, exposed as `alertStopBusy`/`onStopAlert`.
+- `DashboardView.tsx`: **03 Alert & siren** — when an alert is pending or ringing, a green **Stop sound** button appears under Sound alert (shows "Stopping…" until the phone confirms, then the panel reads "Stopped from the dashboard. The phone is silent." and the chip "Stopped from dashboard"); `alertSummary`/`alertTone` handle `REMOTE_STOP`; helper `supportsRemoteStop(meta)` (versionCode ≥ 20 or appVersion ≥ 1.4.1). Older phones (≤ 1.4.0) see Stop sound disabled with "Stop from the dashboard needs phone app 1.4.1…" + the PIN / SMS fallback. Offline phone: Stop sound disabled, the offline block now adds that the siren keeps ringing until the code is entered on the phone. Mobile sticky bar swaps to a green **Stop sound** button while an alert is active and shows the stop-sent / stopped states. New inline `IconStop` in `components/icons.tsx`.
+
+Verification:
+- Android `:app:assembleRelease` BUILD SUCCESSFUL; `releases\guardian-1.4.1.apk` 9,140,949 bytes, versionCode 20 / versionName 1.4.1, signer `29c42b53c5f8...` (same key), minSdk 26 / targetSdk 35. Not yet installed on the real phones.
+- Console `npx tsc --noEmit` exit 0, `npm run build` ✓ (routes unchanged). Playwright on a temporary test phone (app 1.4.1, via service-account REST; deleted afterwards): ringing → Stop sound enabled → click writes `stop_alert pending` with `targetCommandId`, button "Stopping…" disabled, notice "Stop sent…"; simulated phone handling (alert → seen/REMOTE_STOP, stop → done) → panel "Stopped from the dashboard", chip "Stopped from dashboard", Stop sound gone, Sound alert enabled again; pending alert (no keypad yet) also stoppable; PIN-stopped "Seen on phone" unchanged; app 1.4.0 phone shows disabled Stop sound + upgrade note; offline phone shows disabled Stop sound and the SMS/PIN reminder; 390×844 mobile bar swaps to Stop sound and shows Stopping… → Sound alert after stop, docW 375 (no overflow); phone-switch isolation verified (alert state does not leak to the Xiaomi tab); 0 console errors. Real phones: read-only check, test phone removed from `users/{uid}/devices` and `devices/` (Xiaomi `526582aa…` on app 1.4.0, HONOR `12ff4a9d…` sharing off, both untouched).
+
+Limits: dashboard stop needs phone app **1.4.1** installed on the phone; 1.4.0 phones keep PIN / SMS `STOP <pin>` only. Offline phones cannot be stopped from the dashboard (internet command cannot reach them) — PIN or SMS `STOP <pin>`. `stop_alert` is a new command type the old apps ignore (they only handle pending `alert`/`photo`/`location_now`/`unpair`), so the console never shows Stop sound for them.
+
 ### Step 47 - 2026-12-30 - On-demand location + Live mode only (v1.4.0/19) — privacy indicators only while actually used
 
 User request: make location and camera on-demand so Android's privacy indicators (green dot / camera icon) only appear when the app is actually taking a fix or a photo; keep the consent/cover/pairing/alarm behaviour and multi-device console intact; design choice delegated. Phone APK becomes `releases\guardian-1.4.0.apk` (versionCode 19, versionName 1.4.0, same signing key `29c42b53...`, sha256 `1B161C18...`); Firebase rules unchanged.

@@ -68,6 +68,8 @@ export function useDashboard() {
   const [showTrail, setShowTrail] = useState(true);
   const [alertState, setAlertState] = useState<AlertState | null>(null);
   const [alertBusy, setAlertBusy] = useState(false);
+  const [alertStopBusy, setAlertStopBusy] = useState(false);
+  const alertStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [locRequest, setLocRequest] = useState<LocationRequestState | null>(null);
   const [locSending, setLocSending] = useState(false);
   const [sharingFlag, setSharingFlag] = useState<boolean | null>(null);
@@ -214,6 +216,11 @@ export function useDashboard() {
     setDebugError(null);
     setAlertState(null);
     setAlertBusy(false);
+    setAlertStopBusy(false);
+    if (alertStopTimerRef.current) {
+      clearTimeout(alertStopTimerRef.current);
+      alertStopTimerRef.current = null;
+    }
     setLocRequest(null);
     setLocSending(false);
     setBoundDevice(selected);
@@ -257,7 +264,14 @@ export function useDashboard() {
           (b.createdAt ?? 0) - (a.createdAt ?? 0);
         const latest = list.filter((c) => c.type === "alert").sort(byNewest)[0];
         setAlertState(
-          latest ? { status: latest.status ?? "pending", sentAt: latest.createdAt ?? 0 } : null
+          latest
+            ? {
+                id: latest.id,
+                status: latest.status ?? "pending",
+                sentAt: latest.createdAt ?? 0,
+                errorCode: latest.errorCode,
+              }
+            : null
         );
         const latestLoc = list.filter((c) => c.type === "location_now").sort(byNewest)[0];
         setLocRequest(
@@ -275,6 +289,18 @@ export function useDashboard() {
     ];
     return () => unsubscribers.forEach((u) => u());
   }, [selected]);
+
+  // The stop button stays busy until the phone confirms (the alert command
+  // turns "seen"), or until the short safety timer runs out.
+  useEffect(() => {
+    if (!alertState || (alertState.status !== "pending" && alertState.status !== "ringing")) {
+      setAlertStopBusy(false);
+      if (alertStopTimerRef.current) {
+        clearTimeout(alertStopTimerRef.current);
+        alertStopTimerRef.current = null;
+      }
+    }
+  }, [alertState]);
 
   // trail is loaded periodically rather than streamed — keeps egress low
   useEffect(() => {
@@ -622,6 +648,42 @@ export function useDashboard() {
     }
   }
 
+  /**
+   * Dashboard "Stop sound": tells the phone to silence the siren now — the
+   * same stop path as the PIN keypad / SMS STOP. Needs phone app 1.4.1+;
+   * the view disables the button for older apps.
+   */
+  async function stopAlert(deviceId: string) {
+    if (alertStopBusy) return;
+    if (!(presence.online || listener.online)) {
+      showNotice("Phone is offline — enter the siren code on the phone, or text STOP <code>.", "err");
+      return;
+    }
+    if (!alertState || (alertState.status !== "pending" && alertState.status !== "ringing")) {
+      showNotice("Nothing is ringing from the dashboard right now.", "err");
+      return;
+    }
+    setAlertStopBusy(true);
+    try {
+      const cmd = crypto.randomUUID();
+      const t = Date.now();
+      await update(ref(db, `devices/${deviceId}/commands/${cmd}`), {
+        type: "stop_alert",
+        payload: { targetCommandId: alertState.id },
+        status: "pending",
+        createdAt: t,
+        expiresAt: t + 60_000,
+      });
+      void nudge(deviceId, "stop_alert", cmd);
+      showNotice("Stop sent — the phone goes silent in a moment.", "ok");
+      if (alertStopTimerRef.current) clearTimeout(alertStopTimerRef.current);
+      alertStopTimerRef.current = setTimeout(() => setAlertStopBusy(false), 12_000);
+    } catch (err) {
+      setAlertStopBusy(false);
+      showNotice(err instanceof Error ? err.message : "Could not send the stop request.", "err");
+    }
+  }
+
   async function savePin(deviceId: string) {
     const clean = pinInput.replace(/\D/g, "");
     if (!/^\d{4}$/.test(clean)) {
@@ -752,6 +814,7 @@ export function useDashboard() {
     locDebug: viewLocDebug,
     debugError: viewDebugError,
     alertState: viewAlertState,
+    alertStopBusy: bound ? alertStopBusy : false,
     locRequest: viewLocRequest,
     locSending: bound ? locSending : false,
     soundReady,
@@ -781,6 +844,9 @@ export function useDashboard() {
     onUnpair: () => void unpair(),
     onSendAlert: () => {
       if (selected) void sendAlert(selected);
+    },
+    onStopAlert: () => {
+      if (selected) void stopAlert(selected);
     },
     onSavePin: () => {
       if (selected) void savePin(selected);
